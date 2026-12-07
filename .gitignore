@@ -2,6 +2,7 @@ target
 node_modules
 .wrangler
 .idea
+.openidea
 cloudflare/build
 cloudflare/.dev.vars
 cloudflare/.env
