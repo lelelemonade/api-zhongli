@@ -1,9 +1,14 @@
+[workspace]
+members = [".", "shared", "cloudflare"]
+resolver = "2"
+
 [package]
 name = "api-zhongli"
 version = "0.1.0"
 edition = "2021"
 
 [dependencies]
+api-zhongli-shared = { path = "shared" }
 lambda_http = "1.0.0"
 tokio = { version = "1", features = ["macros"] }
 aws-config = "1.0"

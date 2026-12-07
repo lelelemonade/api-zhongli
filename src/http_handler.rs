@@ -1,20 +1,10 @@
+use api_zhongli_shared::{
+    is_credentials_path, ErrorResponse, ObjectCredentials, CORS_ALLOW_HEADERS, CORS_ALLOW_METHODS,
+    CORS_ALLOW_ORIGIN,
+};
 use aws_config::BehaviorVersion;
 use aws_sdk_sts::Client as StsClient;
 use lambda_http::{Body, Error, Request, Response};
-use serde::Serialize;
-
-#[derive(Serialize)]
-struct S3Credentials {
-    access_key_id: String,
-    secret_access_key: String,
-    session_token: String,
-    expiration: String,
-}
-
-#[derive(Serialize)]
-struct ErrorResponse {
-    error: String,
-}
 
 pub(crate) async fn function_handler(event: Request) -> Result<Response<Body>, Error> {
     let method = event.method();
@@ -22,8 +12,9 @@ pub(crate) async fn function_handler(event: Request) -> Result<Response<Body>, E
 
     println!("Received request: {:?}", event);
 
-    match (method.as_str(), path) {
-        ("POST", "/Prod/api-zhongli") => get_s3_credentials().await,
+    match (method.as_str(), is_credentials_path(path)) {
+        ("OPTIONS", true) => Ok(cors_preflight()),
+        ("POST", true) => get_s3_credentials().await,
         _ => {
             let error = ErrorResponse {
                 error: format!("Received request: {:?}", event),
@@ -31,11 +22,23 @@ pub(crate) async fn function_handler(event: Request) -> Result<Response<Body>, E
             let resp = Response::builder()
                 .status(404)
                 .header("content-type", "application/json")
+                .header("access-control-allow-origin", CORS_ALLOW_ORIGIN)
                 .body(serde_json::to_string(&error)?.into())
                 .map_err(Box::new)?;
             Ok(resp)
         }
     }
+}
+
+fn cors_preflight() -> Response<Body> {
+    Response::builder()
+        .status(204)
+        .header("access-control-allow-origin", CORS_ALLOW_ORIGIN)
+        .header("access-control-allow-methods", CORS_ALLOW_METHODS)
+        .header("access-control-allow-headers", CORS_ALLOW_HEADERS)
+        .header("access-control-max-age", "86400")
+        .body(Body::Empty)
+        .expect("valid CORS preflight response")
 }
 
 async fn get_s3_credentials() -> Result<Response<Body>, Error> {
@@ -80,14 +83,11 @@ async fn get_s3_credentials() -> Result<Response<Body>, Error> {
         .await
     {
         Ok(resp) => {
-            // Print the whole SDK response for debugging
             println!("AssumeRole raw response: {:#?}", resp);
             resp
         }
         Err(sdk_err) => {
-            // Print the raw SDK error (full debug)
             eprintln!("Failed to assume role (raw SDK error): {:#?}", sdk_err);
-            // Return the SDK error wrapped as the function's Error
             return Err(Box::new(sdk_err));
         }
     };
@@ -96,7 +96,7 @@ async fn get_s3_credentials() -> Result<Response<Body>, Error> {
         .credentials()
         .ok_or("No credentials returned")?;
 
-    let s3_creds = S3Credentials {
+    let s3_creds = ObjectCredentials {
         access_key_id: credentials.access_key_id().to_string(),
         secret_access_key: credentials.secret_access_key().to_string(),
         session_token: credentials.session_token().to_string(),
@@ -106,9 +106,9 @@ async fn get_s3_credentials() -> Result<Response<Body>, Error> {
     let resp = Response::builder()
         .status(200)
         .header("content-type", "application/json")
-        .header("access-control-allow-origin", "*")
-        .header("access-control-allow-methods", "POST, OPTIONS")
-        .header("access-control-allow-headers", "Content-Type")
+        .header("access-control-allow-origin", CORS_ALLOW_ORIGIN)
+        .header("access-control-allow-methods", CORS_ALLOW_METHODS)
+        .header("access-control-allow-headers", CORS_ALLOW_HEADERS)
         .body(serde_json::to_string(&s3_creds)?.into())
         .map_err(Box::new)?;
 

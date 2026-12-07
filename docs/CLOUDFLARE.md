@@ -1,0 +1,163 @@
+# Cloudflare Worker backend (coexists with AWS)
+
+This repo serves the same credentials JSON from two backends:
+
+| Backend | Package | Deploy | Storage |
+|---------|---------|--------|---------|
+| AWS (default / production today) | root crate `api-zhongli` | `.github/workflows/deploy.yml` → Lambda | S3 `storage-zhongli-dev` |
+| Cloudflare | `cloudflare/` crate `api-zhongli-cf` | Wrangler | R2 (configure bucket name) |
+
+Response contract (unchanged for the frontend):
+
+```json
+{
+  "access_key_id": "...",
+  "secret_access_key": "...",
+  "session_token": "...",
+  "expiration": "2026-03-07T12:00:00+00:00"
+}
+```
+
+Routes: `POST` / `OPTIONS` on `/api-zhongli` and `/Prod/api-zhongli`.
+
+The Cloudflare Worker mints **R2 temporary credentials** via the [Temporary Credentials API](https://developers.cloudflare.com/api/resources/r2/subresources/temporary_credentials/methods/create/), scoped to `object-read-write` on `R2_PREFIX` (default `stickers/`).
+
+---
+
+## 1. One-time Cloudflare setup
+
+### 1.1 R2 bucket
+
+1. Cloudflare Dashboard → **R2** → **Create bucket** (e.g. `storage-zhongli`).
+2. Set **CORS** so the browser can talk to the S3-compatible endpoint from your site:
+
+```json
+[
+  {
+    "AllowedOrigins": [
+      "https://zhongli.dev",
+      "https://lelelemonade.github.io",
+      "http://localhost:5173"
+    ],
+    "AllowedMethods": ["GET", "PUT", "HEAD", "POST"],
+    "AllowedHeaders": ["*"],
+    "ExposeHeaders": ["ETag"],
+    "MaxAgeSeconds": 3600
+  }
+]
+```
+
+(`wrangler r2 bucket cors set …` also works if you prefer CLI.)
+
+### 1.2 R2 API token (parent S3 credentials)
+
+1. R2 → **Manage R2 API Tokens** → **Create API token**.
+2. Permissions: **Object Read & Write** on the bucket above.
+3. Save:
+   - **Access Key ID** → Worker secret `R2_ACCESS_KEY_ID`
+   - **Secret Access Key** → keep offline (not needed by this Worker; used only if you switch to local JWT signing later)
+
+### 1.3 Cloudflare API token (calls temp-credentials API)
+
+1. Dashboard → **My Profile** → **API Tokens** → **Create Token**.
+2. Use a custom token with permission to create R2 temporary credentials, e.g. account **Workers R2 Storage** → **Edit** (or the R2 admin permission Cloudflare documents for this API).
+3. Save the token value → Worker secret `CLOUDFLARE_API_TOKEN`.
+
+### 1.4 Account ID
+
+Dashboard right sidebar / Workers overview → **Account ID** → secret `CLOUDFLARE_ACCOUNT_ID`.
+
+---
+
+## 2. Configure the Worker
+
+From `cloudflare/`:
+
+```bash
+cd cloudflare
+
+# Non-secret vars (edit wrangler.toml or override):
+#   R2_BUCKET=storage-zhongli
+#   R2_PREFIX=stickers/
+#   CREDENTIALS_TTL_SECONDS=3600
+
+npx wrangler secret put CLOUDFLARE_ACCOUNT_ID
+npx wrangler secret put CLOUDFLARE_API_TOKEN
+npx wrangler secret put R2_ACCESS_KEY_ID
+```
+
+Local dev:
+
+```bash
+cp .dev.vars.example .dev.vars
+# edit .dev.vars
+rustup target add wasm32-unknown-unknown
+npx wrangler dev
+```
+
+Smoke test:
+
+```bash
+curl -i -X POST http://127.0.0.1:8787/api-zhongli
+curl -i -X OPTIONS http://127.0.0.1:8787/api-zhongli \
+  -H 'Origin: https://zhongli.dev' \
+  -H 'Access-Control-Request-Method: POST'
+```
+
+---
+
+## 3. Deploy
+
+Prerequisites: Rust `wasm32-unknown-unknown` target, Node/npm, Cloudflare login.
+
+```bash
+cd cloudflare
+rustup target add wasm32-unknown-unknown
+npx wrangler login          # once
+npx wrangler deploy
+```
+
+Wrangler prints the Worker URL, e.g. `https://api-zhongli.<subdomain>.workers.dev`.
+
+Manual check:
+
+```bash
+curl -sS -X POST "https://api-zhongli.<subdomain>.workers.dev/api-zhongli" | jq .
+```
+
+You should see `access_key_id`, `secret_access_key`, `session_token`, `expiration`.
+
+Optional custom domain: add a route / custom domain in the Worker settings or `wrangler.toml` `[routes]`.
+
+---
+
+## 4. Frontend cutover (manual, later)
+
+Keep AWS until you are happy with the Worker. Then in `lelelemonade.github.io` `src/utils/s3Service.ts`:
+
+1. Point `CREDENTIALS_API` at  
+   `https://api-zhongli.<subdomain>.workers.dev/api-zhongli`  
+   (or `/Prod/api-zhongli` — both work).
+2. Point the S3 client at R2:
+   - `region: 'auto'`
+   - `endpoint: https://<ACCOUNT_ID>.r2.cloudflarestorage.com`
+   - `bucket`: your R2 bucket name  
+   (force path-style if the SDK requires it for R2).
+3. Migrate sticker objects from S3 → R2 (or dual-write during transition).
+
+AWS Lambda continues to deploy from `main` via GitHub Actions; it is unchanged in behavior.
+
+---
+
+## 5. Secrets checklist
+
+| Name | Where | Purpose |
+|------|-------|---------|
+| `CLOUDFLARE_ACCOUNT_ID` | Worker secret | Temp-credentials API path |
+| `CLOUDFLARE_API_TOKEN` | Worker secret | `Authorization: Bearer …` for Cloudflare API |
+| `R2_ACCESS_KEY_ID` | Worker secret | `parentAccessKeyId` (R2 S3 access key id) |
+| `R2_BUCKET` | `wrangler.toml` `[vars]` | Target bucket |
+| `R2_PREFIX` | `wrangler.toml` `[vars]` | Scope (default `stickers/`) |
+| `CREDENTIALS_TTL_SECONDS` | `wrangler.toml` `[vars]` | TTL (default `3600`) |
+
+Never commit `.dev.vars` or real tokens.

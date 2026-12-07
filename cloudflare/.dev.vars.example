@@ -1,0 +1,4 @@
+# Local-only secrets for `npx wrangler dev` (do not commit `.dev.vars`).
+CLOUDFLARE_ACCOUNT_ID=your_32_char_account_id
+CLOUDFLARE_API_TOKEN=your_cloudflare_api_token_with_r2_temp_creds_permission
+R2_ACCESS_KEY_ID=your_r2_s3_access_key_id

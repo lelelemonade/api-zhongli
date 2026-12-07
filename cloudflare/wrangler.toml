@@ -1,0 +1,19 @@
+name = "api-zhongli"
+main = "build/index.js"
+compatibility_date = "2026-03-07"
+
+[build]
+command = "cargo install -q \"worker-build@^0.9\" && worker-build --release"
+
+# Non-secret defaults. Override per-env as needed.
+[vars]
+R2_BUCKET = "storage-zhongli"
+R2_PREFIX = "stickers/"
+CREDENTIALS_TTL_SECONDS = "3600"
+
+# Set secrets with:
+#   npx wrangler secret put CLOUDFLARE_ACCOUNT_ID
+#   npx wrangler secret put CLOUDFLARE_API_TOKEN
+#   npx wrangler secret put R2_ACCESS_KEY_ID
+#
+# For local `wrangler dev`, copy `.dev.vars.example` → `.dev.vars`.
