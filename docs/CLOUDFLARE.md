@@ -121,12 +121,37 @@ curl -i -X OPTIONS http://127.0.0.1:8787/ \
 
 ## 3. Deploy
 
+### 3.1 GitHub Actions (push to `main`)
+
+Workflow: [`.github/workflows/deploy-cloudflare.yml`](../.github/workflows/deploy-cloudflare.yml).
+
+Add these **GitHub repo secrets** (Settings → Secrets and variables → Actions):
+
+| GitHub secret | Purpose |
+|---------------|---------|
+| `CLOUDFLARE_ACCOUNT_ID` | Account ID (deploy + Worker secret) |
+| `CLOUDFLARE_API_TOKEN` | Token with **Workers Scripts Edit** (deploy) and permission to call R2 temp-credentials (Worker runtime) |
+| `R2_ACCESS_KEY_ID` | R2 S3 Access Key ID (Worker secret / `parentAccessKeyId`) |
+
+On every push to `main` (or manual **workflow_dispatch**), CI builds the Rust Worker and runs `wrangler deploy`, and syncs the three Worker secrets above.
+
+Then check:
+
+```bash
+curl -sS -X POST "https://api.zhongli.dev/" | jq .
+```
+
+### 3.2 Manual deploy (optional)
+
 Prerequisites: Rust `wasm32-unknown-unknown` target, Node/npm, Cloudflare login, zone `zhongli.dev` on the same account.
 
 ```bash
 cd cloudflare
 rustup target add wasm32-unknown-unknown
 npx wrangler login          # once
+npx wrangler secret put CLOUDFLARE_ACCOUNT_ID
+npx wrangler secret put CLOUDFLARE_API_TOKEN
+npx wrangler secret put R2_ACCESS_KEY_ID
 npx wrangler deploy
 ```
 
@@ -135,11 +160,8 @@ Deploy attaches both:
 - `https://api-zhongli.<subdomain>.workers.dev` (`workers_dev = true`)
 - `https://api.zhongli.dev` (custom domain from `[[routes]]`)
 
-Manual check:
-
 ```bash
 curl -sS -X POST "https://api.zhongli.dev/" | jq .
-# also fine:
 curl -sS -X POST "https://api.zhongli.dev/api-zhongli" | jq .
 ```
 
@@ -166,13 +188,14 @@ AWS Lambda continues to deploy from `main` via GitHub Actions; it is unchanged i
 
 ## 5. Secrets checklist
 
-| Name | Where | Purpose |
-|------|-------|---------|
-| `CLOUDFLARE_ACCOUNT_ID` | Worker secret | Temp-credentials API path |
-| `CLOUDFLARE_API_TOKEN` | Worker secret | `Authorization: Bearer …` for Cloudflare API |
-| `R2_ACCESS_KEY_ID` | Worker secret | `parentAccessKeyId` (R2 S3 access key id) |
-| `R2_BUCKET` | `wrangler.toml` `[vars]` | Target bucket |
-| `R2_PREFIX` | `wrangler.toml` `[vars]` | Scope (default `stickers/`) |
-| `CREDENTIALS_TTL_SECONDS` | `wrangler.toml` `[vars]` | TTL (default `3600`) |
+| Name | GitHub Actions secret | Worker secret | Purpose |
+|------|----------------------|---------------|---------|
+| `CLOUDFLARE_ACCOUNT_ID` | yes | yes (synced by CI) | Account ID / API path |
+| `CLOUDFLARE_API_TOKEN` | yes | yes (synced by CI) | Deploy + `Authorization: Bearer …` at runtime |
+| `R2_ACCESS_KEY_ID` | yes | yes (synced by CI) | `parentAccessKeyId` |
+| `R2_BUCKET` | — | `wrangler.toml` `[vars]` | Target bucket |
+| `R2_PREFIX` | — | `wrangler.toml` `[vars]` | Scope (default `stickers/`) |
+| `CREDENTIALS_TTL_SECONDS` | — | `wrangler.toml` `[vars]` | TTL (default `3600`) |
 
 Never commit `.dev.vars` or real tokens.
+

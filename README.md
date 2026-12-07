@@ -29,10 +29,12 @@ CI: push to `main` runs `.github/workflows/deploy.yml`.
 
 ## Cloudflare
 
-Production URL after deploy: **`https://api.zhongli.dev/`** (also `/api-zhongli`).
+Production URL: **`https://api.zhongli.dev/`** (also `/api-zhongli`).
+
+CI: push to `main` runs `.github/workflows/deploy-cloudflare.yml` (needs GitHub secrets `CLOUDFLARE_ACCOUNT_ID`, `CLOUDFLARE_API_TOKEN`, `R2_ACCESS_KEY_ID`).
 
 ```bash
 cd cloudflare
 npx wrangler dev      # local
-npx wrangler deploy   # secrets + zone zhongli.dev on Cloudflare
+npx wrangler deploy   # manual; usually use GitHub Actions
 ```
