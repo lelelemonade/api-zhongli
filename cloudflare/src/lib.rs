@@ -2,7 +2,7 @@ use api_zhongli_shared::{
     is_credentials_path, ErrorResponse, ObjectCredentials, CORS_ALLOW_HEADERS, CORS_ALLOW_METHODS,
     CORS_ALLOW_ORIGIN,
 };
-use chrono::{Duration, Utc};
+use jiff::{Timestamp, ToSpan};
 use serde::Deserialize;
 use worker::*;
 
@@ -158,7 +158,7 @@ async fn issue_r2_temp_credentials(env: &Env) -> std::result::Result<ObjectCrede
         .session_token
         .ok_or_else(|| "missing sessionToken in temp-credentials result".to_string())?;
 
-    let expiration = (Utc::now() + Duration::seconds(ttl_seconds)).to_rfc3339();
+    let expiration = (Timestamp::now() + ttl_seconds.seconds()).to_string();
 
     Ok(ObjectCredentials {
         access_key_id,
