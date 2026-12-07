@@ -1,0 +1,46 @@
+# Repo-root Wrangler config for Cloudflare dashboard Git builds when
+# Root directory = `/` and Deploy command = `npx wrangler deploy`.
+#
+# Without this file, Wrangler treats the repo as a Pages/static project and
+# fails with: "Could not detect a directory containing static files".
+#
+# Preferred local / CI path remains `cloudflare/` (see cloudflare/wrangler.toml).
+# Keep name, routes, vars, and observability in sync with that file.
+
+name = "api-zhongli"
+main = "cloudflare/build/index.js"
+compatibility_date = "2026-12-07"
+workers_dev = true
+
+# worker-build 0.9 emits `import source` Wasm imports (needs Wrangler >= 4).
+# Runs inside the worker crate so output lands at cloudflare/build/.
+[build]
+command = "cargo install -q \"worker-build@0.9.0\" && (cd cloudflare && worker-build --release)"
+
+[[routes]]
+pattern = "api.zhongli.dev"
+custom_domain = true
+
+[vars]
+R2_BUCKET = "storage-zhongli"
+R2_PREFIX = "stickers/"
+CREDENTIALS_TTL_SECONDS = "3600"
+
+[observability]
+enabled = false
+head_sampling_rate = 1
+redact_query_string = false
+
+[observability.logs]
+enabled = true
+head_sampling_rate = 1
+invocation_logs = true
+persist = true
+
+[observability.traces]
+enabled = true
+head_sampling_rate = 1
+persist = true
+
+[observability.issues]
+enabled = true

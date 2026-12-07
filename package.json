@@ -1,0 +1,11 @@
+{
+  "name": "api-zhongli",
+  "private": true,
+  "scripts": {
+    "deploy": "wrangler deploy",
+    "deploy:cloudflare": "npm --prefix cloudflare exec -- wrangler deploy"
+  },
+  "devDependencies": {
+    "wrangler": "4.171.0"
+  }
+}

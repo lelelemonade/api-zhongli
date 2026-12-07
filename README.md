@@ -39,3 +39,5 @@ npm install           # pins wrangler 4.x
 npx wrangler dev      # local
 npx wrangler deploy   # manual; usually use GitHub Actions
 ```
+
+If the Cloudflare dashboard Git deploy errors with “Could not detect a directory containing static files”, the project is being treated as Pages/static. Set Root directory to `cloudflare` (or `/` with the repo-root `wrangler.toml`), and use a Worker project — see [docs/CLOUDFLARE.md](docs/CLOUDFLARE.md) §3.0.

@@ -121,6 +121,23 @@ curl -i -X OPTIONS http://127.0.0.1:8787/ \
 
 ## 3. Deploy
 
+### 3.0 Cloudflare dashboard Git build (optional)
+
+This is a **Worker**, not a Pages/static site. If the dashboard Root directory is `/` and there is no root `wrangler.toml`, `npx wrangler deploy` fails with:
+
+`Could not detect a directory containing static files`
+
+Use either:
+
+| Setting | Recommended | Also works |
+|---------|-------------|------------|
+| Project type | Worker (not Pages) | — |
+| Root directory | `cloudflare` | `/` (uses repo-root `wrangler.toml`) |
+| Build command | None (Wrangler runs `[build]`) | — |
+| Deploy command | `npx wrangler deploy` | — |
+
+The build needs a Rust `wasm32-unknown-unknown` toolchain (`worker-build`). Cloudflare’s default Git build image may not include it — **prefer GitHub Actions** (§3.1) for production deploys. Dashboard Git integration is fine once the Root directory / `wrangler.toml` setup above is correct and Rust is available in the build environment.
+
 ### 3.1 GitHub Actions (push to `main`)
 
 Workflow: [`.github/workflows/deploy-cloudflare.yml`](../.github/workflows/deploy-cloudflare.yml).

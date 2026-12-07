@@ -1,3 +1,6 @@
+# Canonical config for local `cd cloudflare && npx wrangler deploy` and
+# GitHub Actions (workingDirectory: cloudflare).
+# Repo-root wrangler.toml mirrors this for Cloudflare dashboard Root = `/`.
 name = "api-zhongli"
 main = "build/index.js"
 compatibility_date = "2026-12-07"
