@@ -35,6 +35,7 @@ CI: push to `main` runs `.github/workflows/deploy-cloudflare.yml` (needs GitHub 
 
 ```bash
 cd cloudflare
+npm install           # pins wrangler 4.x
 npx wrangler dev      # local
 npx wrangler deploy   # manual; usually use GitHub Actions
 ```
