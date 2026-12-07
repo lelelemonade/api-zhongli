@@ -25,3 +25,24 @@ CREDENTIALS_TTL_SECONDS = "3600"
 #   npx wrangler secret put R2_ACCESS_KEY_ID
 #
 # For local `wrangler dev`, copy `.dev.vars.example` → `.dev.vars`.
+
+# ...
+[observability]
+enabled = false
+head_sampling_rate = 1
+redact_query_string = false
+
+[observability.logs]
+enabled = true
+head_sampling_rate = 1
+invocation_logs = true
+persist = true
+
+[observability.traces]
+enabled = true
+head_sampling_rate = 1
+persist = true
+
+[observability.issues]
+enabled = true
+# ...
