@@ -1,9 +1,16 @@
 name = "api-zhongli"
 main = "build/index.js"
 compatibility_date = "2026-03-07"
+workers_dev = true
 
 [build]
 command = "cargo install -q \"worker-build@^0.9\" && worker-build --release"
+
+# Serves https://api.zhongli.dev (zone zhongli.dev must be on Cloudflare).
+# Wrangler creates/updates the DNS hostname on deploy when custom_domain = true.
+[[routes]]
+pattern = "api.zhongli.dev"
+custom_domain = true
 
 # Non-secret defaults. Override per-env as needed.
 [vars]

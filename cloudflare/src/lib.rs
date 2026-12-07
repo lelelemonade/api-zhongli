@@ -8,12 +8,17 @@ use worker::*;
 
 const DEFAULT_TTL_SECONDS: i64 = 3600;
 
+/// Paths for the CF Worker, including `/` for https://api.zhongli.dev/
+fn is_worker_credentials_path(path: &str) -> bool {
+    is_credentials_path(path) || path == "/" || path.is_empty()
+}
+
 #[event(fetch)]
 async fn fetch(req: Request, env: Env, _ctx: Context) -> Result<Response> {
     let method = req.method();
     let path = req.path();
 
-    match (method.clone(), is_credentials_path(&path)) {
+    match (method.clone(), is_worker_credentials_path(&path)) {
         (Method::Options, true) => cors_preflight(),
         (Method::Post, true) => match issue_r2_temp_credentials(&env).await {
             Ok(creds) => json_response(200, &creds),

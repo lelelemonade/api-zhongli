@@ -18,7 +18,11 @@ Response contract (unchanged for the frontend):
 }
 ```
 
-Routes: `POST` / `OPTIONS` on `/api-zhongli` and `/Prod/api-zhongli`.
+**Production host:** `https://api.zhongli.dev`
+
+| Method | Paths |
+|--------|--------|
+| `POST` / `OPTIONS` | `/` (preferred on the custom domain), `/api-zhongli`, `/Prod/api-zhongli` |
 
 The Cloudflare Worker mints **R2 temporary credentials** via the [Temporary Credentials API](https://developers.cloudflare.com/api/resources/r2/subresources/temporary_credentials/methods/create/), scoped to `object-read-write` on `R2_PREFIX` (default `stickers/`).
 
@@ -26,7 +30,15 @@ The Cloudflare Worker mints **R2 temporary credentials** via the [Temporary Cred
 
 ## 1. One-time Cloudflare setup
 
-### 1.1 R2 bucket
+### 1.1 DNS / zone for `zhongli.dev`
+
+1. `zhongli.dev` must be a zone on **Cloudflare DNS** (nameservers pointing at Cloudflare).
+2. `wrangler.toml` already declares a **Workers custom domain** for `api.zhongli.dev`. On first `wrangler deploy`, Cloudflare creates the hostname record for the Worker.
+3. Leave apex / `www` as you already host them (e.g. GitHub Pages); only `api` is claimed by this Worker.
+
+If deploy fails with a zone/DNS error, confirm the domain is active in the same Cloudflare account you `wrangler login` with.
+
+### 1.2 R2 bucket
 
 1. Cloudflare Dashboard → **R2** → **Create bucket** (e.g. `storage-zhongli`).
 2. Set **CORS** so the browser can talk to the S3-compatible endpoint from your site:
@@ -49,7 +61,7 @@ The Cloudflare Worker mints **R2 temporary credentials** via the [Temporary Cred
 
 (`wrangler r2 bucket cors set …` also works if you prefer CLI.)
 
-### 1.2 R2 API token (parent S3 credentials)
+### 1.3 R2 API token (parent S3 credentials)
 
 1. R2 → **Manage R2 API Tokens** → **Create API token**.
 2. Permissions: **Object Read & Write** on the bucket above.
@@ -57,13 +69,13 @@ The Cloudflare Worker mints **R2 temporary credentials** via the [Temporary Cred
    - **Access Key ID** → Worker secret `R2_ACCESS_KEY_ID`
    - **Secret Access Key** → keep offline (not needed by this Worker; used only if you switch to local JWT signing later)
 
-### 1.3 Cloudflare API token (calls temp-credentials API)
+### 1.4 Cloudflare API token (calls temp-credentials API)
 
 1. Dashboard → **My Profile** → **API Tokens** → **Create Token**.
 2. Use a custom token with permission to create R2 temporary credentials, e.g. account **Workers R2 Storage** → **Edit** (or the R2 admin permission Cloudflare documents for this API).
 3. Save the token value → Worker secret `CLOUDFLARE_API_TOKEN`.
 
-### 1.4 Account ID
+### 1.5 Account ID
 
 Dashboard right sidebar / Workers overview → **Account ID** → secret `CLOUDFLARE_ACCOUNT_ID`.
 
@@ -95,11 +107,12 @@ rustup target add wasm32-unknown-unknown
 npx wrangler dev
 ```
 
-Smoke test:
+Smoke test (local):
 
 ```bash
+curl -i -X POST http://127.0.0.1:8787/
 curl -i -X POST http://127.0.0.1:8787/api-zhongli
-curl -i -X OPTIONS http://127.0.0.1:8787/api-zhongli \
+curl -i -X OPTIONS http://127.0.0.1:8787/ \
   -H 'Origin: https://zhongli.dev' \
   -H 'Access-Control-Request-Method: POST'
 ```
@@ -108,7 +121,7 @@ curl -i -X OPTIONS http://127.0.0.1:8787/api-zhongli \
 
 ## 3. Deploy
 
-Prerequisites: Rust `wasm32-unknown-unknown` target, Node/npm, Cloudflare login.
+Prerequisites: Rust `wasm32-unknown-unknown` target, Node/npm, Cloudflare login, zone `zhongli.dev` on the same account.
 
 ```bash
 cd cloudflare
@@ -117,17 +130,20 @@ npx wrangler login          # once
 npx wrangler deploy
 ```
 
-Wrangler prints the Worker URL, e.g. `https://api-zhongli.<subdomain>.workers.dev`.
+Deploy attaches both:
+
+- `https://api-zhongli.<subdomain>.workers.dev` (`workers_dev = true`)
+- `https://api.zhongli.dev` (custom domain from `[[routes]]`)
 
 Manual check:
 
 ```bash
-curl -sS -X POST "https://api-zhongli.<subdomain>.workers.dev/api-zhongli" | jq .
+curl -sS -X POST "https://api.zhongli.dev/" | jq .
+# also fine:
+curl -sS -X POST "https://api.zhongli.dev/api-zhongli" | jq .
 ```
 
 You should see `access_key_id`, `secret_access_key`, `session_token`, `expiration`.
-
-Optional custom domain: add a route / custom domain in the Worker settings or `wrangler.toml` `[routes]`.
 
 ---
 
@@ -135,9 +151,8 @@ Optional custom domain: add a route / custom domain in the Worker settings or `w
 
 Keep AWS until you are happy with the Worker. Then in `lelelemonade.github.io` `src/utils/s3Service.ts`:
 
-1. Point `CREDENTIALS_API` at  
-   `https://api-zhongli.<subdomain>.workers.dev/api-zhongli`  
-   (or `/Prod/api-zhongli` — both work).
+1. Point `CREDENTIALS_API` at `https://api.zhongli.dev/`  
+   (or `https://api.zhongli.dev/api-zhongli` — both work).
 2. Point the S3 client at R2:
    - `region: 'auto'`
    - `endpoint: https://<ACCOUNT_ID>.r2.cloudflarestorage.com`
