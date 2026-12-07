@@ -136,7 +136,9 @@ Use either:
 | Build command | None (Wrangler runs `[build]`) | — |
 | Deploy command | `npx wrangler deploy` | — |
 
-The build needs a Rust `wasm32-unknown-unknown` toolchain (`worker-build`). Cloudflare’s default Git build image may not include it — **prefer GitHub Actions** (§3.1) for production deploys. Dashboard Git integration is fine once the Root directory / `wrangler.toml` setup above is correct and Rust is available in the build environment.
+Workers Builds’ image has Node/npm but **not** Rust (`cargo: not found` if you only run `npx wrangler deploy`). The Wrangler `[build]` command runs [`scripts/cf-worker-build.sh`](../scripts/cf-worker-build.sh), which installs rustup + `wasm32-unknown-unknown` when cargo is missing, then runs `worker-build`.
+
+First dashboard builds are slow (toolchain download). For faster, cached deploys prefer **GitHub Actions** (§3.1).
 
 ### 3.1 GitHub Actions (push to `main`)
 

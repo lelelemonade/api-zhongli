@@ -7,8 +7,9 @@ compatibility_date = "2026-12-07"
 workers_dev = true
 
 # worker-build 0.9 emits `import source` Wasm imports (needs Wrangler >= 4 with import-source).
+# Script installs rustup when cargo is missing (Cloudflare Workers Builds).
 [build]
-command = "cargo install -q \"worker-build@0.9.0\" && worker-build --release"
+command = "bash ../scripts/cf-worker-build.sh --cloudflare-dir"
 
 # Serves https://api.zhongli.dev (zone zhongli.dev must be on Cloudflare).
 # Wrangler creates/updates the DNS hostname on deploy when custom_domain = true.

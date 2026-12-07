@@ -14,8 +14,9 @@ workers_dev = true
 
 # worker-build 0.9 emits `import source` Wasm imports (needs Wrangler >= 4).
 # Runs inside the worker crate so output lands at cloudflare/build/.
+# Script installs rustup when cargo is missing (Cloudflare Workers Builds).
 [build]
-command = "cargo install -q \"worker-build@0.9.0\" && (cd cloudflare && worker-build --release)"
+command = "bash scripts/cf-worker-build.sh --repo-root"
 
 [[routes]]
 pattern = "api.zhongli.dev"

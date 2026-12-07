@@ -40,4 +40,7 @@ npx wrangler dev      # local
 npx wrangler deploy   # manual; usually use GitHub Actions
 ```
 
-If the Cloudflare dashboard Git deploy errors with “Could not detect a directory containing static files”, the project is being treated as Pages/static. Set Root directory to `cloudflare` (or `/` with the repo-root `wrangler.toml`), and use a Worker project — see [docs/CLOUDFLARE.md](docs/CLOUDFLARE.md) §3.0.
+Dashboard Git notes (see [docs/CLOUDFLARE.md](docs/CLOUDFLARE.md) §3.0):
+
+- “Could not detect a directory containing static files” → use a **Worker** project; Root directory `cloudflare` (or `/` with repo-root `wrangler.toml`).
+- `cargo: not found` → Workers Builds has no Rust; `[build]` bootstraps via `scripts/cf-worker-build.sh` (or use GitHub Actions).
