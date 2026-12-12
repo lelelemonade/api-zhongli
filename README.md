@@ -31,7 +31,9 @@ CI: push to `main` runs `.github/workflows/deploy.yml`.
 
 Production URL: **`https://api.zhongli.dev/`** (also `/api-zhongli`).
 
-CI: push to `main` runs `.github/workflows/deploy-cloudflare.yml` (needs GitHub secrets `CLOUDFLARE_ACCOUNT_ID`, `CLOUDFLARE_API_TOKEN`, `R2_ACCESS_KEY_ID`).
+CI: push to `main` runs `.github/workflows/deploy-cloudflare.yml` (needs GitHub secrets `CLOUDFLARE_ACCOUNT_ID`, `CLOUDFLARE_API_TOKEN`, `R2_ACCESS_KEY_ID`, plus `WEBAUTHN_CREDENTIAL_JSON` and `SESSION_SECRET` for admin write — see [docs/CLOUDFLARE.md](docs/CLOUDFLARE.md) §6).
+
+Public `POST /` mints **read-only** R2 credentials. Write credentials require a passkey session (`/auth/*` + `POST /write`).
 
 ```bash
 cd cloudflare
