@@ -156,10 +156,10 @@ Add these **GitHub repo secrets** (Settings → Secrets and variables → Action
 | `CLOUDFLARE_ACCOUNT_ID` | Account ID (deploy + Worker secret) |
 | `CLOUDFLARE_API_TOKEN` | Token with **Workers Scripts Edit** (deploy) and permission to call R2 temp-credentials (Worker runtime) |
 | `R2_ACCESS_KEY_ID` | R2 S3 Access Key ID (Worker secret / `parentAccessKeyId`) |
-| `WEBAUTHN_CREDENTIAL_JSON` | Public verifier for your passkey (see §6) — **not** the private key |
-| `SESSION_SECRET` | Random string used to sign challenge + admin session tokens (`openssl rand -base64 32`) |
+| `WEBAUTHN_CREDENTIAL_JSON` | Optional until registered — public verifier for your passkey (see §6) |
+| `SESSION_SECRET` | Optional until registered — HMAC secret (`openssl rand -base64 32`) |
 
-On every push to `main` (or manual **workflow_dispatch**), CI builds the Rust Worker and runs `wrangler deploy`, and syncs the Worker secrets above.
+On every push to `main` (or manual **workflow_dispatch**), CI builds the Rust Worker, deploys, and syncs the required R2 secrets. WebAuthn secrets are uploaded only when those GitHub secrets are non-empty (so deploy does not fail before you finish `/auth/register`).
 
 Then check:
 
@@ -216,8 +216,8 @@ AWS Lambda continues to deploy from `main` via GitHub Actions for the older S3 p
 | `CLOUDFLARE_ACCOUNT_ID` | yes | yes (synced by CI) | Account ID / API path |
 | `CLOUDFLARE_API_TOKEN` | yes | yes (synced by CI) | Deploy + `Authorization: Bearer …` at runtime |
 | `R2_ACCESS_KEY_ID` | yes | yes (synced by CI) | `parentAccessKeyId` |
-| `WEBAUTHN_CREDENTIAL_JSON` | yes | yes (synced by CI) | Passkey **public** verifier JSON |
-| `SESSION_SECRET` | yes | yes (synced by CI) | HMAC for challenges + admin sessions |
+| `WEBAUTHN_CREDENTIAL_JSON` | optional | yes (synced by CI when set) | Passkey **public** verifier JSON |
+| `SESSION_SECRET` | optional | yes (synced by CI when set) | HMAC for challenges + admin sessions |
 | `R2_BUCKET` | — | `wrangler.toml` `[vars]` | Target bucket |
 | `R2_PREFIX` | — | `wrangler.toml` `[vars]` | Scope (default `stickers/`) |
 | `CREDENTIALS_TTL_SECONDS` | — | `wrangler.toml` `[vars]` | TTL (default `3600`) |
