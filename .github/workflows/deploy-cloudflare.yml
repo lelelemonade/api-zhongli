@@ -43,16 +43,34 @@ jobs:
           workingDirectory: cloudflare
           wranglerVersion: "4.171.0"
           command: deploy
-          # Keeps Worker runtime secrets in sync with GitHub Secrets on each deploy.
+          # Required secrets only. Passkey secrets are optional until registered
+          # (empty values make wrangler-action fail with "Failed to upload secrets").
           secrets: |
             CLOUDFLARE_ACCOUNT_ID
             CLOUDFLARE_API_TOKEN
             R2_ACCESS_KEY_ID
-            WEBAUTHN_CREDENTIAL_JSON
-            SESSION_SECRET
         env:
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+
+      # Sync passkey secrets only when present in GitHub Actions secrets.
+      - name: Sync optional WebAuthn secrets
+        working-directory: cloudflare
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           WEBAUTHN_CREDENTIAL_JSON: ${{ secrets.WEBAUTHN_CREDENTIAL_JSON }}
           SESSION_SECRET: ${{ secrets.SESSION_SECRET }}
+        run: |
+          set -euo pipefail
+          if [ -n "${WEBAUTHN_CREDENTIAL_JSON:-}" ]; then
+            printf '%s' "$WEBAUTHN_CREDENTIAL_JSON" | npx --no-install wrangler secret put WEBAUTHN_CREDENTIAL_JSON
+          else
+            echo "WEBAUTHN_CREDENTIAL_JSON not set; skipping (register via /auth/register first)."
+          fi
+          if [ -n "${SESSION_SECRET:-}" ]; then
+            printf '%s' "$SESSION_SECRET" | npx --no-install wrangler secret put SESSION_SECRET
+          else
+            echo "SESSION_SECRET not set; skipping."
+          fi
