@@ -159,7 +159,7 @@ Add these **GitHub repo secrets** (Settings → Secrets and variables → Action
 | `WEBAUTHN_CREDENTIAL_JSON` | Optional until registered — public verifier for your passkey (see §6) |
 | `SESSION_SECRET` | Optional until registered — HMAC secret (`openssl rand -base64 32`) |
 
-On every push to `main` (or manual **workflow_dispatch**), CI builds the Rust Worker, deploys, and syncs the required R2 secrets. WebAuthn secrets are uploaded only when those GitHub secrets are non-empty (so deploy does not fail before you finish `/auth/register`).
+On every push to `main` (or manual **workflow_dispatch**), CI builds and **deploys the Worker first**, then syncs secrets with `wrangler secret put` (required R2 secrets always; WebAuthn secrets only when set). Secrets must be applied after deploy — uploading them beforehand fails when the new Worker version is not yet live.
 
 Then check:
 
