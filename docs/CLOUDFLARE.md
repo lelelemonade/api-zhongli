@@ -22,9 +22,14 @@ Response contract (unchanged for the frontend):
 
 | Method | Paths |
 |--------|--------|
-| `POST` / `OPTIONS` | `/` (preferred on the custom domain), `/api-zhongli`, `/Prod/api-zhongli` |
+| `POST` / `OPTIONS` | `/`, `/api-zhongli` → **object-read-only** temp credentials (public) |
+| `POST` / `OPTIONS` | `/write`, `/api-zhongli/write` → **object-read-write** (requires admin Bearer session) |
+| `GET` | `/auth/assertion-options` → WebAuthn challenge for the stored passkey |
+| `POST` | `/auth/verify` → verify assertion, return session token |
+| `GET` | `/auth/session` → check Bearer session |
+| `GET` | `/auth/register` → one-time helper page that prints `WEBAUTHN_CREDENTIAL_JSON` |
 
-The Cloudflare Worker mints **R2 temporary credentials** via the [Temporary Credentials API](https://developers.cloudflare.com/api/resources/r2/subresources/temporary_credentials/methods/create/), scoped to `object-read-write` on `R2_PREFIX` (default `stickers/`).
+The Cloudflare Worker mints **R2 temporary credentials** via the [Temporary Credentials API](https://developers.cloudflare.com/api/resources/r2/subresources/temporary_credentials/methods/create/), scoped to `R2_PREFIX` (default `stickers/`). Public callers only get read; write requires a passkey-backed session.
 
 ---
 
@@ -151,8 +156,10 @@ Add these **GitHub repo secrets** (Settings → Secrets and variables → Action
 | `CLOUDFLARE_ACCOUNT_ID` | Account ID (deploy + Worker secret) |
 | `CLOUDFLARE_API_TOKEN` | Token with **Workers Scripts Edit** (deploy) and permission to call R2 temp-credentials (Worker runtime) |
 | `R2_ACCESS_KEY_ID` | R2 S3 Access Key ID (Worker secret / `parentAccessKeyId`) |
+| `WEBAUTHN_CREDENTIAL_JSON` | Public verifier for your passkey (see §6) — **not** the private key |
+| `SESSION_SECRET` | Random string used to sign challenge + admin session tokens (`openssl rand -base64 32`) |
 
-On every push to `main` (or manual **workflow_dispatch**), CI builds the Rust Worker and runs `wrangler deploy`, and syncs the three Worker secrets above.
+On every push to `main` (or manual **workflow_dispatch**), CI builds the Rust Worker and runs `wrangler deploy`, and syncs the Worker secrets above.
 
 Then check:
 
@@ -171,6 +178,8 @@ npx wrangler login          # once
 npx wrangler secret put CLOUDFLARE_ACCOUNT_ID
 npx wrangler secret put CLOUDFLARE_API_TOKEN
 npx wrangler secret put R2_ACCESS_KEY_ID
+npx wrangler secret put WEBAUTHN_CREDENTIAL_JSON
+npx wrangler secret put SESSION_SECRET
 npx wrangler deploy
 ```
 
@@ -184,24 +193,19 @@ curl -sS -X POST "https://api.zhongli.dev/" | jq .
 curl -sS -X POST "https://api.zhongli.dev/api-zhongli" | jq .
 ```
 
-You should see `access_key_id`, `secret_access_key`, `session_token`, `expiration`.
+You should see `access_key_id`, `secret_access_key`, `session_token`, `expiration` (read-only scope).
 
 ---
 
-## 4. Frontend cutover (manual, later)
+## 4. Frontend contract
 
-Keep AWS until you are happy with the Worker. Then in `lelelemonade.github.io` `src/utils/s3Service.ts`:
+In `lelelemonade.github.io`:
 
-1. Point `CREDENTIALS_API` at `https://api.zhongli.dev/`  
-   (or `https://api.zhongli.dev/api-zhongli` — both work).
-2. Point the S3 client at R2:
-   - `region: 'auto'`
-   - `endpoint: https://<ACCOUNT_ID>.r2.cloudflarestorage.com`
-   - `bucket`: your R2 bucket name  
-   (force path-style if the SDK requires it for R2).
-3. Migrate sticker objects from S3 → R2 (or dual-write during transition).
+- `POST https://api.zhongli.dev/api-zhongli` → read/list credentials (no auth)
+- Passkey probe on Stickers → `GET /auth/assertion-options` then `POST /auth/verify`
+- Upload uses `POST https://api.zhongli.dev/write` with `Authorization: Bearer <session>`
 
-AWS Lambda continues to deploy from `main` via GitHub Actions; it is unchanged in behavior.
+AWS Lambda continues to deploy from `main` via GitHub Actions for the older S3 path; stickers production uses this Worker.
 
 ---
 
@@ -212,9 +216,27 @@ AWS Lambda continues to deploy from `main` via GitHub Actions; it is unchanged i
 | `CLOUDFLARE_ACCOUNT_ID` | yes | yes (synced by CI) | Account ID / API path |
 | `CLOUDFLARE_API_TOKEN` | yes | yes (synced by CI) | Deploy + `Authorization: Bearer …` at runtime |
 | `R2_ACCESS_KEY_ID` | yes | yes (synced by CI) | `parentAccessKeyId` |
+| `WEBAUTHN_CREDENTIAL_JSON` | yes | yes (synced by CI) | Passkey **public** verifier JSON |
+| `SESSION_SECRET` | yes | yes (synced by CI) | HMAC for challenges + admin sessions |
 | `R2_BUCKET` | — | `wrangler.toml` `[vars]` | Target bucket |
 | `R2_PREFIX` | — | `wrangler.toml` `[vars]` | Scope (default `stickers/`) |
 | `CREDENTIALS_TTL_SECONDS` | — | `wrangler.toml` `[vars]` | TTL (default `3600`) |
+| `WEBAUTHN_RP_ID` | — | `wrangler.toml` `[vars]` | Default `zhongli.dev` |
+| `WEBAUTHN_ORIGINS` | — | `wrangler.toml` `[vars]` | Allowed assertion origins |
 
 Never commit `.dev.vars` or real tokens.
+
+---
+
+## 6. Register your passkey (one-time)
+
+The private key never leaves your phone/browser. You only store the **public** verifier in GitHub/Worker secrets.
+
+1. Open **`https://api.zhongli.dev/auth/register`** on a device that should hold the passkey (Safari/Chrome on your phone or Mac). Prefer an origin under `zhongli.dev` so `rpId` matches.
+2. Tap **Create passkey**, complete the OS prompt, copy the JSON.
+3. Add GitHub Actions secrets:
+   - `WEBAUTHN_CREDENTIAL_JSON` = that JSON (single line is fine)
+   - `SESSION_SECRET` = output of `openssl rand -base64 32`
+4. Redeploy the Worker (push to `main` or `workflow_dispatch`) so CI syncs Worker secrets — or `npx wrangler secret put …` manually.
+5. Visit `https://zhongli.dev/#/stickers`. If this browser has the passkey, the OS may prompt once; after success the upload control appears. Visitors without the passkey see no login UI and no upload button.
 

@@ -16,7 +16,7 @@ pub struct ErrorResponse {
     pub error: String,
 }
 
-/// Paths accepted by both backends for the credentials endpoint.
+/// Paths accepted by both backends for the public (read) credentials endpoint.
 pub fn is_credentials_path(path: &str) -> bool {
     matches!(
         path,
@@ -24,6 +24,38 @@ pub fn is_credentials_path(path: &str) -> bool {
     )
 }
 
+/// Authenticated write-credentials paths (Cloudflare Worker).
+pub fn is_write_credentials_path(path: &str) -> bool {
+    matches!(
+        path,
+        "/write"
+            | "/write/"
+            | "/api-zhongli/write"
+            | "/api-zhongli/write/"
+            | "/Prod/api-zhongli/write"
+            | "/Prod/api-zhongli/write/"
+    )
+}
+
+pub fn is_auth_assertion_options_path(path: &str) -> bool {
+    matches!(
+        path,
+        "/auth/assertion-options" | "/auth/assertion-options/"
+    )
+}
+
+pub fn is_auth_verify_path(path: &str) -> bool {
+    matches!(path, "/auth/verify" | "/auth/verify/")
+}
+
+pub fn is_auth_register_path(path: &str) -> bool {
+    matches!(path, "/auth/register" | "/auth/register/")
+}
+
+pub fn is_auth_session_path(path: &str) -> bool {
+    matches!(path, "/auth/session" | "/auth/session/")
+}
+
 pub const CORS_ALLOW_ORIGIN: &str = "*";
-pub const CORS_ALLOW_METHODS: &str = "POST, OPTIONS";
-pub const CORS_ALLOW_HEADERS: &str = "Content-Type";
+pub const CORS_ALLOW_METHODS: &str = "GET, POST, OPTIONS";
+pub const CORS_ALLOW_HEADERS: &str = "Content-Type, Authorization";
