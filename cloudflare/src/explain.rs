@@ -8,10 +8,10 @@ use wasm_bindgen::JsValue;
 use worker::*;
 
 const AI_BINDING: &str = "AI";
-/// Chinese-strong instruct model on Workers AI.
-const EXPLAIN_MODEL: &str = "@cf/qwen/qwen1.5-14b-chat-awq";
+/// Current Qwen instruct model on Workers AI (qwen1.5-14b-chat-awq deprecated 2025-10-01).
+const EXPLAIN_MODEL: &str = "@cf/qwen/qwen3.8-27b";
 const EXPLAIN_MAX_CHARS: usize = 500;
-const EXPLAIN_MAX_TOKENS: u32 = 1024;
+const EXPLAIN_MAX_TOKENS: u32 = 2048;
 
 #[derive(Debug, Deserialize)]
 pub struct ExplainBody {
@@ -170,6 +170,8 @@ Rules:
         ],
         "max_tokens": EXPLAIN_MAX_TOKENS,
         "temperature": 0.2,
+        // Keep thinking short so the JSON payload stays in the completion budget.
+        "reasoning": { "effort": "low" },
     });
 
     let raw: Value = match ai.run(EXPLAIN_MODEL, &input).await {
@@ -243,16 +245,41 @@ async fn futures_join3<A, B, C>(
 
 fn extract_ai_text(raw: &Value) -> Option<String> {
     if let Some(s) = raw.get("response").and_then(|v| v.as_str()) {
-        return Some(s.to_string());
+        return Some(strip_reasoning_noise(s));
     }
     if let Some(s) = raw.as_str() {
-        return Some(s.to_string());
+        return Some(strip_reasoning_noise(s));
     }
-    // Some models nest under result.response
     if let Some(s) = raw.pointer("/result/response").and_then(|v| v.as_str()) {
-        return Some(s.to_string());
+        return Some(strip_reasoning_noise(s));
+    }
+    // OpenAI-compatible chat.completion shape used by newer Workers AI models.
+    if let Some(s) = raw
+        .pointer("/choices/0/message/content")
+        .and_then(|v| v.as_str())
+    {
+        return Some(strip_reasoning_noise(s));
+    }
+    if let Some(s) = raw
+        .pointer("/result/choices/0/message/content")
+        .and_then(|v| v.as_str())
+    {
+        return Some(strip_reasoning_noise(s));
     }
     None
+}
+
+fn strip_reasoning_noise(text: &str) -> String {
+    let mut out = text.to_string();
+    // Drop thinking wrappers only — leave ```json fences for parse_llm_json brace scan.
+    while let (Some(start), Some(end_rel)) = (out.find("<think>"), out.find("</think>")) {
+        if end_rel < start {
+            break;
+        }
+        let end = end_rel + "</think>".len();
+        out.replace_range(start..end, "");
+    }
+    out
 }
 
 fn parse_llm_json(text: &str) -> Option<LlmPayload> {
