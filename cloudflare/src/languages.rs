@@ -685,6 +685,7 @@ fn header_index(headers: &[String], names: &[&str]) -> Option<usize> {
     })
 }
 
+/// Returns `(word_id, overwritten)`.
 async fn upsert_de_word(
     database: &D1Database,
     lemma: &str,
@@ -692,7 +693,7 @@ async fn upsert_de_word(
     learned: bool,
     explanations_zh: &[String],
     metadata: Value,
-) -> Result<String> {
+) -> Result<(String, bool)> {
     let lemma_search = normalize_lemma_search(lemma);
     let now = now_secs();
     let explanations = serde_json::to_string(explanations_zh).unwrap_or_else(|_| "[]".into());
@@ -714,7 +715,13 @@ async fn upsert_de_word(
             ])?
             .run()
             .await?;
-        return Ok(existing.id);
+        // Overwrite translation links on re-import.
+        database
+            .prepare("DELETE FROM word_links WHERE from_word_id = ? AND relation = 'translation'")
+            .bind(&[JsValue::from_str(&existing.id)])?
+            .run()
+            .await?;
+        return Ok((existing.id, true));
     }
 
     let id = new_id("w");
@@ -736,7 +743,7 @@ async fn upsert_de_word(
         ])?
         .run()
         .await?;
-    Ok(id)
+    Ok((id, false))
 }
 
 async fn upsert_en_and_link(
@@ -754,6 +761,15 @@ async fn upsert_en_and_link(
     let now = now_secs();
 
     let en_id = if let Some(existing) = find_word(database, "en", &lemma_search, pos).await? {
+        database
+            .prepare("UPDATE words SET lemma = ?, updated_at = ? WHERE id = ?")
+            .bind(&[
+                JsValue::from_str(lemma),
+                JsValue::from_f64(now as f64),
+                JsValue::from_str(&existing.id),
+            ])?
+            .run()
+            .await?;
         existing.id
     } else {
         let id = new_id("w");
@@ -818,9 +834,21 @@ async fn import_csv(mut req: Request, env: &Env) -> Result<Response> {
     let gender_i = header_index(&headers, &["gender", "artikel", "article"]);
     let plural_i = header_index(&headers, &["plural", "pluralform"]);
 
+    let data_rows = lines.len().saturating_sub(1);
+    // Keep each Worker invocation under D1 subrequest limits; clients should batch.
+    if data_rows > 40 {
+        return json_err(
+            400,
+            format!(
+                "batch too large ({data_rows} rows). Send at most 40 data rows per request (keep the header)."
+            ),
+        );
+    }
+
     let database = db(env)?;
     let mut imported = 0u32;
     let mut linked_en = 0u32;
+    let mut overwritten = 0u32;
     let mut errors: Vec<String> = Vec::new();
 
     for (idx, line) in lines.iter().skip(1).enumerate() {
@@ -881,18 +909,49 @@ async fn import_csv(mut req: Request, env: &Env) -> Result<Response> {
         }
 
         match upsert_de_word(&database, lemma, &pos, learned, &explanations_zh, metadata).await {
-            Ok(de_id) => {
+            Ok((de_id, was_overwrite)) => {
                 imported += 1;
+                if was_overwrite {
+                    overwritten += 1;
+                }
                 for en in &en_parts {
-                    // Drop leading "to " noise optionally kept in lemma
-                    if let Err(e) = upsert_en_and_link(&database, &de_id, en, &pos).await {
-                        errors.push(format!("row {row_num} EN link '{en}': {e}"));
-                    } else {
-                        linked_en += 1;
+                    match upsert_en_and_link(&database, &de_id, en, &pos).await {
+                        Ok(()) => linked_en += 1,
+                        Err(e) => {
+                            let msg = format!("{e}");
+                            errors.push(format!("row {row_num} EN link '{en}': {msg}"));
+                            if msg.contains("Too many API requests") {
+                                return crate::json_response(
+                                    200,
+                                    &json!({
+                                        "imported": imported,
+                                        "linked_en": linked_en,
+                                        "overwritten": overwritten,
+                                        "errors": errors,
+                                        "truncated": true,
+                                    }),
+                                );
+                            }
+                        }
                     }
                 }
             }
-            Err(e) => errors.push(format!("row {row_num} ({lemma}): {e}")),
+            Err(e) => {
+                let msg = format!("{e}");
+                errors.push(format!("row {row_num} ({lemma}): {msg}"));
+                if msg.contains("Too many API requests") {
+                    return crate::json_response(
+                        200,
+                        &json!({
+                            "imported": imported,
+                            "linked_en": linked_en,
+                            "overwritten": overwritten,
+                            "errors": errors,
+                            "truncated": true,
+                        }),
+                    );
+                }
+            }
         }
     }
 
@@ -901,7 +960,9 @@ async fn import_csv(mut req: Request, env: &Env) -> Result<Response> {
         &json!({
             "imported": imported,
             "linked_en": linked_en,
+            "overwritten": overwritten,
             "errors": errors,
+            "truncated": false,
         }),
     )
 }
