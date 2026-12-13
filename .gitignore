@@ -4,6 +4,7 @@ node_modules
 .idea
 .openidea
 cloudflare/build
+cloudflare/scripts/.cache
 cloudflare/.dev.vars
 cloudflare/.env
 .env
