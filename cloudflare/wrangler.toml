@@ -40,6 +40,9 @@ database_name = "zhongli-languages"
 database_id = "f04fba32-cf32-4bb1-b78d-be3724cd3c35"
 migrations_dir = "migrations"
 
+[ai]
+binding = "AI"
+
 # ...
 [observability]
 enabled = false

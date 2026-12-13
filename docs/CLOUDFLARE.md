@@ -24,7 +24,8 @@ Response contract for the frontend:
 | `GET` | `/auth/session` → check Bearer session |
 | `GET` | `/auth/register` → one-time helper page that prints `WEBAUTHN_CREDENTIAL_JSON` |
 | `GET` | `/languages/stats`, `/languages/words`, `/languages/words/:id`, `/languages/wiktionary` → public vocabulary read (words sorted by `frequency_rank`, most common first) |
-| `POST` | `/languages/translate` → Azure Translator F0 proxy (public; D1-cached; EN/DE → `zh-Hans` by default) |
+| `POST` | `/languages/translate` → Azure Translator F0 proxy (admin; D1-cached; EN/DE → `zh-Hans` by default) |
+| `POST` | `/languages/explain` → Workers AI + Azure hybrid Chinese→DE/EN/JA vocabulary coach (admin) |
 | `POST` | `/languages/frequency` → admin batch update of `frequency_rank` (see `cloudflare/scripts/backfill-frequency.mjs`) |
 | `POST` / `PATCH` / `DELETE` | `/languages/*` mutating routes → admin Bearer session (import, links, learned, create) |
 

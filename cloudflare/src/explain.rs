@@ -1,0 +1,409 @@
+//! Passkey-gated Chinese → multilingual vocabulary explain via Workers AI + Azure.
+
+use crate::languages::{self, WordRow};
+use api_zhongli_shared::ErrorResponse;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use wasm_bindgen::JsValue;
+use worker::*;
+
+const AI_BINDING: &str = "AI";
+/// Chinese-strong instruct model on Workers AI.
+const EXPLAIN_MODEL: &str = "@cf/qwen/qwen1.5-14b-chat-awq";
+const EXPLAIN_MAX_CHARS: usize = 500;
+const EXPLAIN_MAX_TOKENS: u32 = 1024;
+
+#[derive(Debug, Deserialize)]
+pub struct ExplainBody {
+    /// Chinese (or mixed) word / phrase the owner already knows.
+    pub message: String,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
+pub struct ExplainProposal {
+    pub language: String,
+    pub lemma: String,
+    pub pos: String,
+    pub explanations_zh: Vec<String>,
+    pub note_zh: Option<String>,
+    pub exists: bool,
+    pub existing_id: Option<String>,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
+pub struct ExplainAlternative {
+    pub lemma: String,
+    pub pos: Option<String>,
+    pub note_zh: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ExplainResponse {
+    pub explanation_zh: String,
+    pub azure_literals: AzureLiterals,
+    pub alternatives: ExplainAlternatives,
+    pub proposals: Vec<ExplainProposal>,
+    pub model: String,
+}
+
+#[derive(Debug, Serialize, Default)]
+pub struct AzureLiterals {
+    pub de: Option<String>,
+    pub en: Option<String>,
+    pub ja: Option<String>,
+}
+
+#[derive(Debug, Serialize, Default)]
+pub struct ExplainAlternatives {
+    pub de: Vec<ExplainAlternative>,
+    pub en: Vec<ExplainAlternative>,
+    pub ja: Vec<ExplainAlternative>,
+}
+
+#[derive(Debug, Deserialize)]
+struct LlmPayload {
+    explanation_zh: Option<String>,
+    alternatives: Option<LlmAlternatives>,
+    proposals: Option<Vec<LlmProposal>>,
+}
+
+#[derive(Debug, Deserialize)]
+struct LlmAlternatives {
+    de: Option<Vec<LlmAltItem>>,
+    en: Option<Vec<LlmAltItem>>,
+    ja: Option<Vec<LlmAltItem>>,
+}
+
+#[derive(Debug, Deserialize)]
+struct LlmAltItem {
+    lemma: Option<String>,
+    pos: Option<String>,
+    note_zh: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct LlmProposal {
+    language: Option<String>,
+    lemma: Option<String>,
+    pos: Option<String>,
+    explanations_zh: Option<Vec<String>>,
+    note_zh: Option<String>,
+}
+
+fn json_err(status: u16, error: impl Into<String>) -> Result<Response> {
+    crate::json_response(status, &ErrorResponse { error: error.into() })
+}
+
+pub async fn explain_word(mut req: Request, env: &Env) -> Result<Response> {
+    let body: ExplainBody = match req.json().await {
+        Ok(b) => b,
+        Err(_) => return json_err(400, "invalid JSON body"),
+    };
+
+    let message = body.message.trim();
+    if message.is_empty() {
+        return json_err(400, "message required");
+    }
+    if message.chars().count() > EXPLAIN_MAX_CHARS {
+        return json_err(
+            400,
+            format!("message at most {EXPLAIN_MAX_CHARS} characters"),
+        );
+    }
+
+    // Azure literal candidates (zh → de/en/ja) run first; LLM refines POS / glosses.
+    let (azure_de, azure_en, azure_ja) = futures_join3(
+        languages::azure_translate_one_public(env, "zh-Hans", "de", message),
+        languages::azure_translate_one_public(env, "zh-Hans", "en", message),
+        languages::azure_translate_one_public(env, "zh-Hans", "ja", message),
+    )
+    .await;
+
+    let azure_literals = AzureLiterals {
+        de: azure_de.clone(),
+        en: azure_en.clone(),
+        ja: azure_ja.clone(),
+    };
+
+    let ai = match env.ai(AI_BINDING) {
+        Ok(ai) => ai,
+        Err(_) => {
+            return json_err(503, "Workers AI binding unavailable");
+        }
+    };
+
+    let system = r#"You are a multilingual vocabulary coach for a Chinese speaker learning German (primary), English, and Japanese.
+Reply with ONLY valid JSON (no markdown fences) matching:
+{
+  "explanation_zh": "中文解释该词/短语的含义与用法",
+  "alternatives": {
+    "de": [{"lemma":"...","pos":"noun|verb|adjective|adverb|other","note_zh":"可选备注"}],
+    "en": [{"lemma":"...","pos":"...","note_zh":"..."}],
+    "ja": [{"lemma":"...","pos":"...","note_zh":"..."}]
+  },
+  "proposals": [
+    {"language":"de|en|ja","lemma":"...","pos":"...","explanations_zh":["中文义项"],"note_zh":"可选"}
+  ]
+}
+Rules:
+- explanation_zh must be Chinese.
+- proposals should include the best missing study targets: prefer one primary de lemma, plus en and ja when useful (up to 6 total).
+- Use dictionary lemmas (German nouns with article only if essential; prefer bare lemma).
+- pos must be one of: verb, noun, adjective, adverb, other.
+- Prefer Azure literal hints when they look correct; refine spelling/POS when needed.
+- alternatives are related synonyms/near-equivalents (may overlap proposals).
+"#;
+
+    let user = format!(
+        "学习者输入（中文）: {message}\n\
+         Azure 直译候选: de={:?}, en={:?}, ja={:?}\n\
+         请按 JSON schema 输出。",
+        azure_de.as_deref().unwrap_or(""),
+        azure_en.as_deref().unwrap_or(""),
+        azure_ja.as_deref().unwrap_or(""),
+    );
+
+    let input = json!({
+        "messages": [
+            { "role": "system", "content": system },
+            { "role": "user", "content": user }
+        ],
+        "max_tokens": EXPLAIN_MAX_TOKENS,
+        "temperature": 0.2,
+    });
+
+    let raw: Value = match ai.run(EXPLAIN_MODEL, &input).await {
+        Ok(v) => v,
+        Err(err) => {
+            console_error!("Workers AI run failed: {err}");
+            return json_err(502, "Workers AI request failed");
+        }
+    };
+
+    let text = extract_ai_text(&raw).unwrap_or_default();
+    let parsed = parse_llm_json(&text).unwrap_or_else(|| {
+        // Fallback: seed proposals from Azure literals alone.
+        LlmPayload {
+            explanation_zh: Some(format!("「{message}」的多语对照（模型未返回完整 JSON，已用直译候选）。")),
+            alternatives: None,
+            proposals: Some(fallback_proposals(
+                message,
+                azure_de.as_deref(),
+                azure_en.as_deref(),
+                azure_ja.as_deref(),
+            )),
+        }
+    });
+
+    let explanation_zh = parsed
+        .explanation_zh
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| format!("「{message}」——请核对下列多语提案。"));
+
+    let alternatives = map_alternatives(parsed.alternatives);
+    let mut proposals = map_proposals(parsed.proposals.unwrap_or_default());
+
+    // If LLM omitted proposals, fill from Azure.
+    if proposals.is_empty() {
+        proposals = map_proposals(fallback_proposals(
+            message,
+            azure_de.as_deref(),
+            azure_en.as_deref(),
+            azure_ja.as_deref(),
+        ));
+    }
+
+    enrich_existence(env, &mut proposals).await;
+
+    crate::json_response(
+        200,
+        &ExplainResponse {
+            explanation_zh,
+            azure_literals,
+            alternatives,
+            proposals,
+            model: EXPLAIN_MODEL.to_string(),
+        },
+    )
+}
+
+/// Join three independent futures without an extra crate dependency.
+async fn futures_join3<A, B, C>(
+    a: impl std::future::Future<Output = A>,
+    b: impl std::future::Future<Output = B>,
+    c: impl std::future::Future<Output = C>,
+) -> (A, B, C) {
+    // Sequential is fine for three Azure calls that share cache; start a first then others.
+    // Prefer true concurrency via join when wasm supports it — use futures::future::join3 pattern manually:
+    let a = a.await;
+    let b = b.await;
+    let c = c.await;
+    (a, b, c)
+}
+
+fn extract_ai_text(raw: &Value) -> Option<String> {
+    if let Some(s) = raw.get("response").and_then(|v| v.as_str()) {
+        return Some(s.to_string());
+    }
+    if let Some(s) = raw.as_str() {
+        return Some(s.to_string());
+    }
+    // Some models nest under result.response
+    if let Some(s) = raw.pointer("/result/response").and_then(|v| v.as_str()) {
+        return Some(s.to_string());
+    }
+    None
+}
+
+fn parse_llm_json(text: &str) -> Option<LlmPayload> {
+    let trimmed = text.trim();
+    let json_slice = if let Some(start) = trimmed.find('{') {
+        let end = trimmed.rfind('}')?;
+        &trimmed[start..=end]
+    } else {
+        trimmed
+    };
+    serde_json::from_str(json_slice).ok()
+}
+
+fn fallback_proposals(
+    zh: &str,
+    de: Option<&str>,
+    en: Option<&str>,
+    ja: Option<&str>,
+) -> Vec<LlmProposal> {
+    let gloss = vec![zh.trim().to_string()];
+    let mut out = Vec::new();
+    if let Some(lemma) = de.filter(|s| !s.trim().is_empty()) {
+        out.push(LlmProposal {
+            language: Some("de".into()),
+            lemma: Some(lemma.trim().to_string()),
+            pos: Some("other".into()),
+            explanations_zh: Some(gloss.clone()),
+            note_zh: Some("Azure literal".into()),
+        });
+    }
+    if let Some(lemma) = en.filter(|s| !s.trim().is_empty()) {
+        out.push(LlmProposal {
+            language: Some("en".into()),
+            lemma: Some(lemma.trim().to_string()),
+            pos: Some("other".into()),
+            explanations_zh: Some(gloss.clone()),
+            note_zh: Some("Azure literal".into()),
+        });
+    }
+    if let Some(lemma) = ja.filter(|s| !s.trim().is_empty()) {
+        out.push(LlmProposal {
+            language: Some("ja".into()),
+            lemma: Some(lemma.trim().to_string()),
+            pos: Some("other".into()),
+            explanations_zh: Some(gloss),
+            note_zh: Some("Azure literal".into()),
+        });
+    }
+    out
+}
+
+fn normalize_pos(raw: Option<&str>) -> String {
+    match raw.map(|s| s.trim().to_lowercase()).as_deref() {
+        Some("verb") | Some("v") => "verb".into(),
+        Some("noun") | Some("n") | Some("substantiv") => "noun".into(),
+        Some("adjective") | Some("adj") | Some("adjektiv") => "adjective".into(),
+        Some("adverb") | Some("adv") => "adverb".into(),
+        _ => "other".into(),
+    }
+}
+
+fn map_alternatives(raw: Option<LlmAlternatives>) -> ExplainAlternatives {
+    let map_list = |items: Option<Vec<LlmAltItem>>| -> Vec<ExplainAlternative> {
+        items
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|item| {
+                let lemma = item.lemma?.trim().to_string();
+                if lemma.is_empty() {
+                    return None;
+                }
+                Some(ExplainAlternative {
+                    lemma,
+                    pos: item.pos.map(|p| normalize_pos(Some(&p))),
+                    note_zh: item.note_zh.filter(|s| !s.trim().is_empty()),
+                })
+            })
+            .take(5)
+            .collect()
+    };
+    let alts = raw.unwrap_or(LlmAlternatives {
+        de: None,
+        en: None,
+        ja: None,
+    });
+    ExplainAlternatives {
+        de: map_list(alts.de),
+        en: map_list(alts.en),
+        ja: map_list(alts.ja),
+    }
+}
+
+fn map_proposals(raw: Vec<LlmProposal>) -> Vec<ExplainProposal> {
+    raw.into_iter()
+        .filter_map(|p| {
+            let language = p.language?.trim().to_lowercase();
+            if !matches!(language.as_str(), "de" | "en" | "ja") {
+                return None;
+            }
+            let lemma = p.lemma?.trim().to_string();
+            if lemma.is_empty() {
+                return None;
+            }
+            let explanations_zh = p
+                .explanations_zh
+                .unwrap_or_default()
+                .into_iter()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>();
+            Some(ExplainProposal {
+                language,
+                lemma,
+                pos: normalize_pos(p.pos.as_deref()),
+                explanations_zh,
+                note_zh: p.note_zh.filter(|s| !s.trim().is_empty()),
+                exists: false,
+                existing_id: None,
+            })
+        })
+        .take(6)
+        .collect()
+}
+
+async fn enrich_existence(env: &Env, proposals: &mut [ExplainProposal]) {
+    let Ok(database) = languages::db(env) else {
+        return;
+    };
+    for p in proposals.iter_mut() {
+        let needle = languages::normalize_lemma_search(&p.lemma);
+        if needle.is_empty() {
+            continue;
+        }
+        let row = database
+            .prepare(
+                "SELECT id, language, lemma, lemma_search, pos, learned, explanations_zh, metadata, frequency_rank, fixed, created_at, updated_at
+                 FROM words WHERE language = ? AND lemma_search = ? LIMIT 1",
+            )
+            .bind(&[
+                JsValue::from_str(&p.language),
+                JsValue::from_str(&needle),
+            ])
+            .ok();
+        let Some(stmt) = row else { continue };
+        if let Ok(Some(found)) = stmt.first::<WordRow>(None).await {
+            p.exists = true;
+            p.existing_id = Some(found.id);
+            // Prefer stored POS when already in vocabulary.
+            if !found.pos.is_empty() {
+                p.pos = found.pos;
+            }
+        }
+    }
+}
