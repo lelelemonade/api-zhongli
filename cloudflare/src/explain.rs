@@ -13,7 +13,7 @@ const AI_BINDING: &str = "AI";
 const EXPLAIN_MODEL: &str = "@cf/zai-org/glm-4.7-flash";
 const EXPLAIN_MAX_CHARS: usize = 500;
 /// Coach replies are small JSON; keep the cap tight to bound latency.
-const EXPLAIN_MAX_TOKENS: u32 = 512;
+const EXPLAIN_MAX_TOKENS: u32 = 896;
 
 #[derive(Debug, Deserialize)]
 pub struct ExplainBody {
@@ -39,9 +39,20 @@ pub struct ExplainAlternative {
     pub note_zh: Option<String>,
 }
 
+#[derive(Debug, Serialize, Deserialize, Clone, Default)]
+pub struct LexiconZh {
+    pub summary: Option<String>,
+    pub register: Option<String>,
+    pub politeness: Option<String>,
+    pub listener_feel: Option<String>,
+    pub usage: Option<String>,
+    pub culture: Option<String>,
+}
+
 #[derive(Debug, Serialize)]
 pub struct ExplainResponse {
     pub explanation_zh: String,
+    pub lexicon_zh: LexiconZh,
     pub azure_literals: AzureLiterals,
     pub alternatives: ExplainAlternatives,
     pub proposals: Vec<ExplainProposal>,
@@ -65,6 +76,7 @@ pub struct ExplainAlternatives {
 #[derive(Debug, Deserialize)]
 struct LlmPayload {
     explanation_zh: Option<String>,
+    lexicon_zh: Option<LexiconZh>,
     alternatives: Option<LlmAlternatives>,
     proposals: Option<Vec<LlmProposal>>,
 }
@@ -137,23 +149,31 @@ pub async fn explain_word(mut req: Request, env: &Env) -> Result<Response> {
     let system = r#"You are a multilingual vocabulary coach for a Chinese speaker learning German (primary), English, and Japanese.
 Reply with ONLY valid JSON (no markdown fences) matching:
 {
-  "explanation_zh": "中文解释该词/短语的含义与用法",
+  "explanation_zh": "一段话总括（中文）",
+  "lexicon_zh": {
+    "summary": "词典式释义，2-4句",
+    "register": "正式|中性|口语|俚语等",
+    "politeness": "礼貌程度与注意",
+    "listener_feel": "听者常见感受",
+    "usage": "典型场景与搭配",
+    "culture": "可选：典故或文化背景"
+  },
   "alternatives": {
     "de": [{"lemma":"...","pos":"noun|verb|adjective|adverb|other","note_zh":"可选备注"}],
     "en": [{"lemma":"...","pos":"...","note_zh":"..."}],
     "ja": [{"lemma":"...","pos":"...","note_zh":"..."}]
   },
   "proposals": [
-    {"language":"de|en|ja","lemma":"...","pos":"...","explanations_zh":["中文义项"],"note_zh":"可选"}
+    {"language":"de|en|ja","lemma":"...","pos":"...","explanations_zh":["简短中文标签"],"note_zh":"可选"}
   ]
 }
 Rules:
-- explanation_zh must be Chinese.
-- proposals should include the best missing study targets: prefer one primary de lemma, plus en and ja when useful (up to 6 total).
-- Use dictionary lemmas (German nouns with article only if essential; prefer bare lemma).
+- All lexicon_zh and explanation_zh fields must be Chinese.
+- proposals: exactly one primary German (de) lemma; up to 3 en and up to 3 ja near-equivalents (8 total max).
+- alternatives: extra en/ja/de synonyms (2-3 per language) with note_zh nuance; may overlap proposals.
+- Use dictionary lemmas (German nouns without article unless essential).
 - pos must be one of: verb, noun, adjective, adverb, other.
 - Prefer Azure literal hints when they look correct; refine spelling/POS when needed.
-- alternatives are related synonyms/near-equivalents (may overlap proposals).
 "#;
 
     let user = format!(
@@ -191,6 +211,7 @@ Rules:
         // Fallback: seed proposals from Azure literals alone.
         LlmPayload {
             explanation_zh: Some(format!("「{message}」的多语对照（模型未返回完整 JSON，已用直译候选）。")),
+            lexicon_zh: None,
             alternatives: None,
             proposals: Some(fallback_proposals(
                 message,
@@ -205,6 +226,12 @@ Rules:
         .explanation_zh
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| format!("「{message}」——请核对下列多语提案。"));
+
+    let mut lexicon_zh = parsed.lexicon_zh.unwrap_or_default();
+    trim_lexicon(&mut lexicon_zh);
+    if lexicon_zh.summary.is_none() && !explanation_zh.is_empty() {
+        lexicon_zh.summary = Some(explanation_zh.clone());
+    }
 
     let alternatives = map_alternatives(parsed.alternatives);
     let mut proposals = map_proposals(parsed.proposals.unwrap_or_default());
@@ -225,6 +252,7 @@ Rules:
         200,
         &ExplainResponse {
             explanation_zh,
+            lexicon_zh,
             azure_literals,
             alternatives,
             proposals,
@@ -404,8 +432,27 @@ fn map_proposals(raw: Vec<LlmProposal>) -> Vec<ExplainProposal> {
                 existing_id: None,
             })
         })
-        .take(6)
+        .take(8)
         .collect()
+}
+
+fn trim_lexicon(lex: &mut LexiconZh) {
+    fn trim_opt(slot: &mut Option<String>) {
+        if let Some(s) = slot {
+            let t = s.trim();
+            if t.is_empty() {
+                *slot = None;
+            } else {
+                *s = t.to_string();
+            }
+        }
+    }
+    trim_opt(&mut lex.summary);
+    trim_opt(&mut lex.register);
+    trim_opt(&mut lex.politeness);
+    trim_opt(&mut lex.listener_feel);
+    trim_opt(&mut lex.usage);
+    trim_opt(&mut lex.culture);
 }
 
 async fn enrich_existence(env: &Env, proposals: &mut [ExplainProposal]) {
