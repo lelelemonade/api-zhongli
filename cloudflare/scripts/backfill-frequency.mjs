@@ -137,11 +137,11 @@ async function postRanks(language, ranksObj) {
 
 function writeSqlFile(path, language, entries) {
   const now = Math.floor(Date.now() / 1000);
+  // D1 via `wrangler d1 execute --file` rejects BEGIN/COMMIT; each statement runs atomically.
   const lines = [
     `-- frequency_rank backfill for language=${language}`,
     `-- generated ${new Date().toISOString()}; ${entries.length} lemmas`,
     `-- apply: cd cloudflare && npx wrangler d1 execute zhongli-languages --remote --file=scripts/.cache/${LANG}-frequency.sql`,
-    'BEGIN TRANSACTION;',
   ];
 
   for (let i = 0; i < entries.length; i += SQL_CHUNK) {
@@ -158,7 +158,6 @@ function writeSqlFile(path, language, entries) {
     lines.push(`WHERE language = ${sqlQuote(language)} AND lemma_search IN (${inList});`);
   }
 
-  lines.push('COMMIT;');
   lines.push('');
   mkdirSync(dirname(path), { recursive: true });
   writeFileSync(path, lines.join('\n'));
