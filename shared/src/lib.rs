@@ -16,7 +16,8 @@ pub struct ErrorResponse {
     pub error: String,
 }
 
-/// Paths accepted by both backends for the public (read) credentials endpoint.
+/// Paths accepted for the public (read) credentials endpoint.
+/// `/Prod/...` kept for older clients that mirrored API Gateway stage paths.
 pub fn is_credentials_path(path: &str) -> bool {
     matches!(
         path,
