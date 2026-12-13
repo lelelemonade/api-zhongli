@@ -6,3 +6,6 @@ R2_ACCESS_KEY_ID=your_r2_s3_access_key_id
 WEBAUTHN_CREDENTIAL_JSON={"credentialId":"...","publicKeyJwk":{"kty":"EC","crv":"P-256","x":"...","y":"..."}}
 # openssl rand -base64 32
 SESSION_SECRET=replace_with_long_random_string
+# Azure Translator F0 (Keys and Endpoint / Cloud Shell keys list). Never commit real keys.
+AZURE_TRANSLATOR_KEY=your_azure_translator_key1
+AZURE_TRANSLATOR_REGION=global
