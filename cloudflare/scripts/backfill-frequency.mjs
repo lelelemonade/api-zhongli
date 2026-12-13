@@ -205,7 +205,7 @@ if (SQL_OUT) {
   writeSqlFile(SQL_OUT, LANG, entries);
   console.log(`Wrote ${entries.length} updates → ${SQL_OUT}`);
   console.log(
-    `Apply with:\n  cd cloudflare && npx wrangler d1 execute zhongli-languages --remote --file=${SQL_OUT}`,
+    `Apply with:\n  cd cloudflare && npx wrangler d1 execute zhongli-languages --remote --file=scripts/.cache/${LANG}-frequency.sql`,
   );
   process.exit(0);
 }
