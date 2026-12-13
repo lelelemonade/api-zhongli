@@ -122,6 +122,12 @@ fn json_err(status: u16, error: impl Into<String>) -> Result<Response> {
 }
 
 pub async fn explain_word(mut req: Request, env: &Env) -> Result<Response> {
+    let started = now_ms();
+    let colo = req
+        .cf()
+        .map(|cf| cf.colo())
+        .unwrap_or_else(|| "unknown".into());
+
     let body: ExplainBody = match req.json().await {
         Ok(b) => b,
         Err(_) => return json_err(400, "invalid JSON body"),
@@ -131,12 +137,17 @@ pub async fn explain_word(mut req: Request, env: &Env) -> Result<Response> {
     if message.is_empty() {
         return json_err(400, "message required");
     }
-    if message.chars().count() > EXPLAIN_MAX_CHARS {
+    let message_chars = message.chars().count();
+    if message_chars > EXPLAIN_MAX_CHARS {
         return json_err(
             400,
             format!("message at most {EXPLAIN_MAX_CHARS} characters"),
         );
     }
+
+    console_log!(
+        "explain start colo={colo} model={EXPLAIN_MODEL} chars={message_chars} max_tokens={EXPLAIN_MAX_TOKENS}"
+    );
 
     let ai = match env.ai(AI_BINDING) {
         Ok(ai) => ai,
@@ -191,11 +202,16 @@ Rules:
     let raw: Value = match ai.run(EXPLAIN_MODEL, &input).await {
         Ok(v) => v,
         Err(err) => {
-            console_error!("Workers AI run failed: {err}");
+            let llm_ms = now_ms().saturating_sub(llm_started);
+            console_error!(
+                "Workers AI run failed after {llm_ms}ms colo={colo} model={EXPLAIN_MODEL}: {err}"
+            );
             return json_err(502, "Workers AI request failed");
         }
     };
     let llm_ms = now_ms().saturating_sub(llm_started);
+    let ai_shape = summarize_ai_raw(&raw);
+    console_log!("explain ai_done colo={colo} llm_ms={llm_ms} {ai_shape}");
 
     let text_raw = extract_ai_text_raw(&raw).unwrap_or_default();
     let had_think = text_raw.contains("<think>");
@@ -253,13 +269,16 @@ Rules:
     let alternatives = map_alternatives(parsed.alternatives);
     let mut proposals = map_proposals(parsed.proposals.unwrap_or_default());
 
+    let enrich_started = now_ms();
+    enrich_existence(env, &mut proposals).await;
+    let enrich_ms = now_ms().saturating_sub(enrich_started);
+    let total_ms = now_ms().saturating_sub(started);
+
     console_log!(
-        "explain source={source} llm_ms={llm_ms} azure_ms={azure_ms} parse_ok={parse_ok} text_len={} had_think={had_think} proposals={}",
+        "explain done colo={colo} source={source} llm_ms={llm_ms} azure_ms={azure_ms} enrich_ms={enrich_ms} total_ms={total_ms} parse_ok={parse_ok} had_think={had_think} text_len={} proposals={} {ai_shape}",
         text.len(),
         proposals.len()
     );
-
-    enrich_existence(env, &mut proposals).await;
 
     crate::json_response(
         200,
@@ -273,6 +292,36 @@ Rules:
             source: source.to_string(),
             timings: ExplainTimings { llm_ms, azure_ms },
         },
+    )
+}
+
+/// Compact shape of a Workers AI payload for wrangler/logpush (tokens, finish, keys).
+fn summarize_ai_raw(raw: &Value) -> String {
+    let keys = match raw {
+        Value::Object(map) => map.keys().cloned().collect::<Vec<_>>().join(","),
+        Value::Array(_) => "array".into(),
+        other => other.to_string(),
+    };
+    let usage = raw.get("usage").or_else(|| raw.pointer("/result/usage"));
+    let token = |name: &str| -> String {
+        let alt = name.replace("tokens", "token_count");
+        usage
+            .and_then(|u| u.get(name).or_else(|| u.get(alt.as_str())))
+            .and_then(|v| v.as_u64().or_else(|| v.as_f64().map(|n| n as u64)))
+            .map(|n| n.to_string())
+            .unwrap_or_else(|| "-".into())
+    };
+    let finish = raw
+        .pointer("/choices/0/finish_reason")
+        .or_else(|| raw.pointer("/result/choices/0/finish_reason"))
+        .or_else(|| raw.get("finish_reason"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("-");
+    format!(
+        "keys={keys} finish={finish} prompt_tokens={} completion_tokens={} total_tokens={}",
+        token("prompt_tokens"),
+        token("completion_tokens"),
+        token("total_tokens"),
     )
 }
 
