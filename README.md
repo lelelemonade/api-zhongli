@@ -1,39 +1,27 @@
 # api-zhongli
 
-Credentials API for the personal site stickers flow. Two backends share one JSON contract:
+Credentials API for the personal site stickers flow. Cloudflare Worker only:
 
-- **AWS Lambda** (root crate) — STS AssumeRole → temp S3 keys for `storage-zhongli-dev`
-- **Cloudflare Worker** (`cloudflare/`) — R2 Temporary Credentials API → temp R2 keys
+- Mints short-lived **R2** credentials (S3-compatible) for bucket `storage-zhongli`
+- Public `POST /` / `POST /api-zhongli` → **read-only**
+- Write credentials require a passkey session (`/auth/*` + `POST /write`)
 
-See [docs/CLOUDFLARE.md](docs/CLOUDFLARE.md) for Cloudflare setup, secrets, and deploy.
+See [docs/CLOUDFLARE.md](docs/CLOUDFLARE.md) for setup, secrets, and deploy.
 
 ## Layout
 
 ```
-├── src/                 # AWS Lambda (cargo lambda)
-├── shared/              # Shared response types + path helpers
+├── shared/              # Response types + path helpers
 ├── cloudflare/          # Rust Worker (workers-rs + wrangler)
 ├── docs/CLOUDFLARE.md
-└── .github/workflows/deploy.yml   # AWS only
+└── .github/workflows/deploy-cloudflare.yml
 ```
 
-## AWS (unchanged)
-
-```bash
-cargo test
-cargo lambda build --release --arm64
-cargo lambda deploy api-zhongli
-```
-
-CI: push to `main` runs `.github/workflows/deploy.yml`.
-
-## Cloudflare
+## Deploy / develop
 
 Production URL: **`https://api.zhongli.dev/`** (also `/api-zhongli`).
 
 CI: push to `main` runs `.github/workflows/deploy-cloudflare.yml` (needs GitHub secrets `CLOUDFLARE_ACCOUNT_ID`, `CLOUDFLARE_API_TOKEN`, `R2_ACCESS_KEY_ID`, plus `WEBAUTHN_CREDENTIAL_JSON` and `SESSION_SECRET` for admin write — see [docs/CLOUDFLARE.md](docs/CLOUDFLARE.md) §6).
-
-Public `POST /` mints **read-only** R2 credentials. Write credentials require a passkey session (`/auth/*` + `POST /write`).
 
 ```bash
 cd cloudflare

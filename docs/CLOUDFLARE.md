@@ -1,13 +1,8 @@
-# Cloudflare Worker backend (coexists with AWS)
+# Cloudflare Worker (R2 credentials API)
 
-This repo serves the same credentials JSON from two backends:
+This repo is a single Cloudflare Worker (`cloudflare/` crate `api-zhongli-cf`) that mints short-lived R2 credentials for the stickers flow on [zhongli.dev](https://zhongli.dev).
 
-| Backend | Package | Deploy | Storage |
-|---------|---------|--------|---------|
-| AWS (default / production today) | root crate `api-zhongli` | `.github/workflows/deploy.yml` → Lambda | S3 `storage-zhongli-dev` |
-| Cloudflare | `cloudflare/` crate `api-zhongli-cf` | Wrangler | R2 (configure bucket name) |
-
-Response contract (unchanged for the frontend):
+Response contract for the frontend:
 
 ```json
 {
@@ -29,7 +24,9 @@ Response contract (unchanged for the frontend):
 | `GET` | `/auth/session` → check Bearer session |
 | `GET` | `/auth/register` → one-time helper page that prints `WEBAUTHN_CREDENTIAL_JSON` |
 
-The Cloudflare Worker mints **R2 temporary credentials** via the [Temporary Credentials API](https://developers.cloudflare.com/api/resources/r2/subresources/temporary_credentials/methods/create/), scoped to `R2_PREFIX` (default `stickers/`). Public callers only get read; write requires a passkey-backed session.
+Credentials come from the [R2 Temporary Credentials API](https://developers.cloudflare.com/api/resources/r2/subresources/temporary_credentials/methods/create/), scoped to `R2_PREFIX` (default `stickers/`). Public callers only get read; write requires a passkey-backed session.
+
+The site talks to R2 with the S3-compatible API (`@aws-sdk/client-s3` in the browser). That SDK is a protocol client pointed at `*.r2.cloudflarestorage.com` — there is no Amazon AWS backend in this repo.
 
 ---
 
@@ -66,7 +63,7 @@ If deploy fails with a zone/DNS error, confirm the domain is active in the same 
 
 (`wrangler r2 bucket cors set …` also works if you prefer CLI.)
 
-### 1.3 R2 API token (parent S3 credentials)
+### 1.3 R2 API token (parent access key)
 
 1. R2 → **Manage R2 API Tokens** → **Create API token**.
 2. Permissions: **Object Read & Write** on the bucket above.
@@ -155,7 +152,7 @@ Add these **GitHub repo secrets** (Settings → Secrets and variables → Action
 |---------------|---------|
 | `CLOUDFLARE_ACCOUNT_ID` | Account ID (deploy + Worker secret) |
 | `CLOUDFLARE_API_TOKEN` | Token with **Workers Scripts Edit** (deploy) and permission to call R2 temp-credentials (Worker runtime) |
-| `R2_ACCESS_KEY_ID` | R2 S3 Access Key ID (Worker secret / `parentAccessKeyId`) |
+| `R2_ACCESS_KEY_ID` | R2 Access Key ID (Worker secret / `parentAccessKeyId`) |
 | `WEBAUTHN_CREDENTIAL_JSON` | Optional until registered — public verifier for your passkey (see §6) |
 | `SESSION_SECRET` | Optional until registered — HMAC secret (`openssl rand -base64 32`) |
 
@@ -204,8 +201,7 @@ In `lelelemonade.github.io`:
 - `POST https://api.zhongli.dev/api-zhongli` → read/list credentials (no auth)
 - Passkey probe on Stickers → `GET /auth/assertion-options` then `POST /auth/verify`
 - Upload uses `POST https://api.zhongli.dev/write` with `Authorization: Bearer <session>`
-
-AWS Lambda continues to deploy from `main` via GitHub Actions for the older S3 path; stickers production uses this Worker.
+- Browser uses `@aws-sdk/client-s3` (+ presigner) against the R2 S3-compatible endpoint
 
 ---
 
@@ -239,4 +235,3 @@ The private key never leaves your phone/browser. You only store the **public** v
    - `SESSION_SECRET` = output of `openssl rand -base64 32`
 4. Redeploy the Worker (push to `main` or `workflow_dispatch`) so CI syncs Worker secrets — or `npx wrangler secret put …` manually.
 5. Visit `https://zhongli.dev/#/stickers`. If this browser has the passkey, the OS may prompt once; after success the upload control appears. Visitors without the passkey see no login UI and no upload button.
-
