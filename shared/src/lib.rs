@@ -64,6 +64,11 @@ pub fn is_languages_path(path: &str) -> bool {
         || path.starts_with("/languages/")
 }
 
+/// Admin free-tier usage snapshot (Azure + Cloudflare).
+pub fn is_usage_path(path: &str) -> bool {
+    matches!(path, "/usage" | "/usage/")
+}
+
 pub const CORS_ALLOW_ORIGIN: &str = "*";
 pub const CORS_ALLOW_METHODS: &str = "GET, POST, PATCH, DELETE, OPTIONS";
 pub const CORS_ALLOW_HEADERS: &str = "Content-Type, Authorization";
