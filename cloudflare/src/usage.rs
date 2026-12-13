@@ -256,6 +256,7 @@ async fn r2_storage_bytes(env: &Env) -> Option<u64> {
               orderBy: [datetime_DESC]
             ) {
               max { payloadSize }
+              dimensions { datetime }
             }
           }
         }
