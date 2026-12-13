@@ -29,6 +29,12 @@ CREDENTIALS_TTL_SECONDS = "3600"
 WEBAUTHN_RP_ID = "zhongli.dev"
 WEBAUTHN_ORIGINS = "https://zhongli.dev,https://lelelemonade.github.io,http://localhost:5173"
 
+[[d1_databases]]
+binding = "LanguagesDB"
+database_name = "zhongli-languages"
+database_id = "f04fba32-cf32-4bb1-b78d-be3724cd3c35"
+migrations_dir = "cloudflare/migrations"
+
 [observability]
 enabled = false
 head_sampling_rate = 1

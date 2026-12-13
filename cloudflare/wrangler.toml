@@ -34,6 +34,12 @@ WEBAUTHN_ORIGINS = "https://zhongli.dev,https://lelelemonade.github.io,http://lo
 #
 # For local `wrangler dev`, copy `.dev.vars.example` → `.dev.vars`.
 
+[[d1_databases]]
+binding = "LanguagesDB"
+database_name = "zhongli-languages"
+database_id = "f04fba32-cf32-4bb1-b78d-be3724cd3c35"
+migrations_dir = "migrations"
+
 # ...
 [observability]
 enabled = false
