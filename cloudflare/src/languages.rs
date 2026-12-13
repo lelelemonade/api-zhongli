@@ -1,0 +1,1125 @@
+//! Languages vocabulary API backed by D1.
+
+use crate::auth;
+use api_zhongli_shared::ErrorResponse;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use wasm_bindgen::JsValue;
+use worker::*;
+
+const BINDING: &str = "LanguagesDB";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WordRow {
+    pub id: String,
+    pub language: String,
+    pub lemma: String,
+    pub lemma_search: String,
+    pub pos: String,
+    pub learned: i64,
+    pub explanations_zh: String,
+    pub metadata: String,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WordOut {
+    pub id: String,
+    pub language: String,
+    pub lemma: String,
+    pub pos: String,
+    pub learned: bool,
+    pub explanations_zh: Vec<String>,
+    pub metadata: Value,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LinkedWord {
+    pub id: String,
+    pub language: String,
+    pub lemma: String,
+    pub pos: String,
+    pub learned: bool,
+    pub direction: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WordDetail {
+    #[serde(flatten)]
+    pub word: WordOut,
+    pub links: Vec<LinkedWord>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct CreateWordBody {
+    pub language: String,
+    pub lemma: String,
+    pub pos: Option<String>,
+    pub learned: Option<bool>,
+    pub explanations_zh: Option<Vec<String>>,
+    pub metadata: Option<Value>,
+    /// Optional: create translation links to these existing word IDs.
+    pub link_to: Option<Vec<String>>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct PatchWordBody {
+    pub lemma: Option<String>,
+    pub pos: Option<String>,
+    pub learned: Option<bool>,
+    pub explanations_zh: Option<Vec<String>>,
+    pub metadata: Option<Value>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct LinkBody {
+    pub from_word_id: String,
+    pub to_word_id: String,
+    pub relation: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ImportBody {
+    /// verb | noun | adjective
+    pub pos: String,
+    /// Raw CSV text (header row required).
+    pub csv: String,
+}
+
+fn db(env: &Env) -> Result<D1Database> {
+    env.d1(BINDING)
+}
+
+fn now_secs() -> i64 {
+    js_sys::Date::now() as i64 / 1000
+}
+
+fn new_id(prefix: &str) -> String {
+    let mut bytes = [0u8; 10];
+    let _ = getrandom::getrandom(&mut bytes);
+    let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+    format!("{prefix}_{hex}")
+}
+
+pub fn normalize_lemma_search(lemma: &str) -> String {
+    lemma
+        .trim()
+        .to_lowercase()
+        .chars()
+        .filter(|c| *c != '/')
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn split_slash_parts(raw: &str) -> Vec<String> {
+    raw.split('/')
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
+fn parse_boolish(raw: &str) -> bool {
+    matches!(
+        raw.trim().to_lowercase().as_str(),
+        "1" | "true" | "yes" | "y" | "x" | "✓" | "checked"
+    )
+}
+
+fn word_out(row: &WordRow) -> WordOut {
+    let explanations_zh: Vec<String> =
+        serde_json::from_str(&row.explanations_zh).unwrap_or_default();
+    let metadata: Value = serde_json::from_str(&row.metadata).unwrap_or(json!({}));
+    WordOut {
+        id: row.id.clone(),
+        language: row.language.clone(),
+        lemma: row.lemma.clone(),
+        pos: row.pos.clone(),
+        learned: row.learned != 0,
+        explanations_zh,
+        metadata,
+        created_at: row.created_at,
+        updated_at: row.updated_at,
+    }
+}
+
+fn require_admin(env: &Env, req: &Request) -> std::result::Result<(), (u16, String)> {
+    let authorization = req.headers().get("Authorization").ok().flatten();
+    auth::validate_session_token(env, authorization.as_deref()).map_err(|e| (401, e))
+}
+
+fn json_err(status: u16, error: impl Into<String>) -> Result<Response> {
+    crate::json_response(status, &ErrorResponse { error: error.into() })
+}
+
+pub async fn handle(req: Request, env: Env, path: &str, method: Method) -> Result<Response> {
+    let path = path.trim_end_matches('/');
+
+    // CORS preflight handled by caller for /languages*
+
+    if path == "/languages/stats" && method == Method::Get {
+        return stats(&env).await;
+    }
+
+    if path == "/languages/words" && method == Method::Get {
+        return list_words(&req, &env).await;
+    }
+
+    if path == "/languages/words" && method == Method::Post {
+        if let Err((code, err)) = require_admin(&env, &req) {
+            return json_err(code, err);
+        }
+        return create_word(req, &env).await;
+    }
+
+    if path == "/languages/import" && method == Method::Post {
+        if let Err((code, err)) = require_admin(&env, &req) {
+            return json_err(code, err);
+        }
+        return import_csv(req, &env).await;
+    }
+
+    if path == "/languages/links" && method == Method::Post {
+        if let Err((code, err)) = require_admin(&env, &req) {
+            return json_err(code, err);
+        }
+        return create_link(req, &env).await;
+    }
+
+    if path == "/languages/links" && method == Method::Delete {
+        if let Err((code, err)) = require_admin(&env, &req) {
+            return json_err(code, err);
+        }
+        return delete_link(req, &env).await;
+    }
+
+    if path == "/languages/wiktionary" && method == Method::Get {
+        return wiktionary_proxy(&req, &env).await;
+    }
+
+    if let Some(id) = path.strip_prefix("/languages/words/") {
+        if !id.is_empty() && !id.contains('/') {
+            match method {
+                Method::Get => return get_word(&env, id).await,
+                Method::Patch => {
+                    if let Err((code, err)) = require_admin(&env, &req) {
+                        return json_err(code, err);
+                    }
+                    return patch_word(req, &env, id).await;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    json_err(404, format!("not found: {method:?} {path}"))
+}
+
+async fn stats(env: &Env) -> Result<Response> {
+    let database = db(env)?;
+    let rows = database
+        .prepare(
+            "SELECT language, pos, COUNT(*) as total, SUM(learned) as learned
+             FROM words GROUP BY language, pos",
+        )
+        .all()
+        .await?
+        .results::<StatsRow>()?;
+
+    let mut by_language: Value = json!({});
+    for row in rows {
+        let lang = row.language;
+        let entry = by_language
+            .as_object_mut()
+            .unwrap()
+            .entry(lang.clone())
+            .or_insert_with(|| json!({ "total": 0, "learned": 0, "by_pos": {} }));
+        let total = entry["total"].as_i64().unwrap_or(0) + row.total;
+        let learned = entry["learned"].as_i64().unwrap_or(0) + row.learned.unwrap_or(0);
+        entry["total"] = json!(total);
+        entry["learned"] = json!(learned);
+        let pos_key = row.pos.unwrap_or_else(|| "other".to_string());
+        entry["by_pos"][pos_key] = json!({
+            "total": row.total,
+            "learned": row.learned.unwrap_or(0),
+        });
+    }
+
+    crate::json_response(
+        200,
+        &json!({
+            "languages": by_language,
+            "side_learning": { "ja": { "status": "side", "note": "Coming soon" } }
+        }),
+    )
+}
+
+#[derive(Deserialize)]
+struct StatsRow {
+    language: String,
+    pos: Option<String>,
+    total: i64,
+    learned: Option<i64>,
+}
+
+async fn list_words(req: &Request, env: &Env) -> Result<Response> {
+    let url = req.url()?;
+    let lang = url
+        .query_pairs()
+        .find(|(k, _)| k == "lang")
+        .map(|(_, v)| v.to_string());
+    let q = url
+        .query_pairs()
+        .find(|(k, _)| k == "q")
+        .map(|(_, v)| v.to_string())
+        .unwrap_or_default();
+    let pos = url
+        .query_pairs()
+        .find(|(k, _)| k == "pos")
+        .map(|(_, v)| v.to_string());
+    let learned = url
+        .query_pairs()
+        .find(|(k, _)| k == "learned")
+        .and_then(|(_, v)| match v.as_ref() {
+            "1" | "true" => Some(1i64),
+            "0" | "false" => Some(0i64),
+            _ => None,
+        });
+    let limit: i64 = url
+        .query_pairs()
+        .find(|(k, _)| k == "limit")
+        .and_then(|(_, v)| v.parse().ok())
+        .unwrap_or(50)
+        .clamp(1, 200);
+    let cursor = url
+        .query_pairs()
+        .find(|(k, _)| k == "cursor")
+        .map(|(_, v)| v.to_string());
+
+    let mut sql = String::from(
+        "SELECT id, language, lemma, lemma_search, pos, learned, explanations_zh, metadata, created_at, updated_at
+         FROM words WHERE 1=1",
+    );
+    let mut binds: Vec<JsValue> = Vec::new();
+
+    if let Some(lang) = &lang {
+        sql.push_str(" AND language = ?");
+        binds.push(JsValue::from_str(lang));
+    }
+    if let Some(pos) = &pos {
+        sql.push_str(" AND pos = ?");
+        binds.push(JsValue::from_str(pos));
+    }
+    if let Some(learned) = learned {
+        sql.push_str(" AND learned = ?");
+        binds.push(JsValue::from_f64(learned as f64));
+    }
+    if !q.trim().is_empty() {
+        let needle = format!("%{}%", normalize_lemma_search(&q));
+        sql.push_str(" AND (lemma_search LIKE ? OR explanations_zh LIKE ?)");
+        binds.push(JsValue::from_str(&needle));
+        binds.push(JsValue::from_str(&format!("%{}%", q.trim())));
+    }
+    if let Some(cursor) = &cursor {
+        sql.push_str(" AND id > ?");
+        binds.push(JsValue::from_str(cursor));
+    }
+    sql.push_str(" ORDER BY lemma_search ASC, id ASC LIMIT ?");
+    binds.push(JsValue::from_f64(limit as f64));
+
+    let database = db(env)?;
+    let stmt = database.prepare(&sql).bind(&binds)?;
+    let rows = stmt.all().await?.results::<WordRow>()?;
+    let words: Vec<WordOut> = rows.iter().map(word_out).collect();
+    let next_cursor = if words.len() as i64 == limit {
+        words.last().map(|w| w.id.clone())
+    } else {
+        None
+    };
+
+    crate::json_response(
+        200,
+        &json!({
+            "words": words,
+            "next_cursor": next_cursor,
+        }),
+    )
+}
+
+async fn get_word(env: &Env, id: &str) -> Result<Response> {
+    let database = db(env)?;
+    let row = database
+        .prepare(
+            "SELECT id, language, lemma, lemma_search, pos, learned, explanations_zh, metadata, created_at, updated_at
+             FROM words WHERE id = ?",
+        )
+        .bind(&[JsValue::from_str(id)])?
+        .first::<WordRow>(None)
+        .await?;
+
+    let Some(row) = row else {
+        return json_err(404, "word not found");
+    };
+
+    let links = load_links(&database, id).await?;
+    crate::json_response(
+        200,
+        &WordDetail {
+            word: word_out(&row),
+            links,
+        },
+    )
+}
+
+async fn load_links(database: &D1Database, id: &str) -> Result<Vec<LinkedWord>> {
+    #[derive(Deserialize)]
+    struct LinkJoin {
+        id: String,
+        language: String,
+        lemma: String,
+        pos: String,
+        learned: i64,
+        direction: String,
+    }
+
+    let outbound = database
+        .prepare(
+            "SELECT w.id, w.language, w.lemma, w.pos, w.learned, 'out' as direction
+             FROM word_links l JOIN words w ON w.id = l.to_word_id
+             WHERE l.from_word_id = ?",
+        )
+        .bind(&[JsValue::from_str(id)])?
+        .all()
+        .await?
+        .results::<LinkJoin>()?;
+
+    let inbound = database
+        .prepare(
+            "SELECT w.id, w.language, w.lemma, w.pos, w.learned, 'in' as direction
+             FROM word_links l JOIN words w ON w.id = l.from_word_id
+             WHERE l.to_word_id = ?",
+        )
+        .bind(&[JsValue::from_str(id)])?
+        .all()
+        .await?
+        .results::<LinkJoin>()?;
+
+    let mut out = Vec::new();
+    for r in outbound.into_iter().chain(inbound.into_iter()) {
+        out.push(LinkedWord {
+            id: r.id,
+            language: r.language,
+            lemma: r.lemma,
+            pos: r.pos,
+            learned: r.learned != 0,
+            direction: r.direction,
+        });
+    }
+    Ok(out)
+}
+
+async fn create_word(mut req: Request, env: &Env) -> Result<Response> {
+    let body: CreateWordBody = match req.json().await {
+        Ok(b) => b,
+        Err(_) => return json_err(400, "invalid JSON body"),
+    };
+
+    if !matches!(body.language.as_str(), "de" | "en" | "ja") {
+        return json_err(400, "language must be de, en, or ja");
+    }
+    let lemma = body.lemma.trim();
+    if lemma.is_empty() {
+        return json_err(400, "lemma required");
+    }
+
+    let database = db(env)?;
+    let now = now_secs();
+    let id = new_id("w");
+    let lemma_search = normalize_lemma_search(lemma);
+    let explanations = serde_json::to_string(&body.explanations_zh.unwrap_or_default())
+        .unwrap_or_else(|_| "[]".into());
+    let metadata = serde_json::to_string(&body.metadata.unwrap_or(json!({})))
+        .unwrap_or_else(|_| "{}".into());
+    let learned = if body.learned.unwrap_or(false) { 1i64 } else { 0 };
+    let pos = body
+        .pos
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("other")
+        .to_string();
+
+    // Upsert-like: if unique exists, return existing.
+    if let Some(existing) = find_word(&database, &body.language, &lemma_search, &pos).await? {
+        if let Some(links) = body.link_to {
+            for to_id in links {
+                let _ = insert_link(&database, &existing.id, &to_id, "translation").await;
+            }
+        }
+        let links = load_links(&database, &existing.id).await?;
+        return crate::json_response(
+            200,
+            &WordDetail {
+                word: word_out(&existing),
+                links,
+            },
+        );
+    }
+
+    database
+        .prepare(
+            "INSERT INTO words (id, language, lemma, lemma_search, pos, learned, explanations_zh, metadata, created_at, updated_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(&[
+            JsValue::from_str(&id),
+            JsValue::from_str(&body.language),
+            JsValue::from_str(lemma),
+            JsValue::from_str(&lemma_search),
+            JsValue::from_str(&pos),
+            JsValue::from_f64(learned as f64),
+            JsValue::from_str(&explanations),
+            JsValue::from_str(&metadata),
+            JsValue::from_f64(now as f64),
+            JsValue::from_f64(now as f64),
+        ])?
+        .run()
+        .await?;
+
+    if let Some(links) = body.link_to {
+        for to_id in links {
+            let _ = insert_link(&database, &id, &to_id, "translation").await;
+        }
+    }
+
+    get_word(env, &id).await
+}
+
+async fn find_word(
+    database: &D1Database,
+    language: &str,
+    lemma_search: &str,
+    pos: &str,
+) -> Result<Option<WordRow>> {
+    let row = database
+        .prepare(
+            "SELECT id, language, lemma, lemma_search, pos, learned, explanations_zh, metadata, created_at, updated_at
+             FROM words WHERE language = ? AND lemma_search = ? AND pos = ?",
+        )
+        .bind(&[
+            JsValue::from_str(language),
+            JsValue::from_str(lemma_search),
+            JsValue::from_str(pos),
+        ])?
+        .first::<WordRow>(None)
+        .await?;
+    Ok(row)
+}
+
+async fn insert_link(
+    database: &D1Database,
+    from_id: &str,
+    to_id: &str,
+    relation: &str,
+) -> Result<()> {
+    if from_id == to_id {
+        return Ok(());
+    }
+    let id = new_id("l");
+    let now = now_secs();
+    let _ = database
+        .prepare(
+            "INSERT OR IGNORE INTO word_links (id, from_word_id, to_word_id, relation, created_at)
+             VALUES (?, ?, ?, ?, ?)",
+        )
+        .bind(&[
+            JsValue::from_str(&id),
+            JsValue::from_str(from_id),
+            JsValue::from_str(to_id),
+            JsValue::from_str(relation),
+            JsValue::from_f64(now as f64),
+        ])?
+        .run()
+        .await?;
+    Ok(())
+}
+
+async fn patch_word(mut req: Request, env: &Env, id: &str) -> Result<Response> {
+    let body: PatchWordBody = match req.json().await {
+        Ok(b) => b,
+        Err(_) => return json_err(400, "invalid JSON body"),
+    };
+    let database = db(env)?;
+    let existing = database
+        .prepare(
+            "SELECT id, language, lemma, lemma_search, pos, learned, explanations_zh, metadata, created_at, updated_at
+             FROM words WHERE id = ?",
+        )
+        .bind(&[JsValue::from_str(id)])?
+        .first::<WordRow>(None)
+        .await?;
+    let Some(existing) = existing else {
+        return json_err(404, "word not found");
+    };
+
+    let lemma = body
+        .lemma
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&existing.lemma);
+    let lemma_search = normalize_lemma_search(lemma);
+    let pos = body
+        .pos
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| existing.pos.clone());
+    let learned = body
+        .learned
+        .map(|b| if b { 1i64 } else { 0 })
+        .unwrap_or(existing.learned);
+    let explanations = if let Some(zh) = body.explanations_zh {
+        serde_json::to_string(&zh).unwrap_or_else(|_| existing.explanations_zh.clone())
+    } else {
+        existing.explanations_zh.clone()
+    };
+    let metadata = if let Some(meta) = body.metadata {
+        serde_json::to_string(&meta).unwrap_or_else(|_| existing.metadata.clone())
+    } else {
+        existing.metadata.clone()
+    };
+    let now = now_secs();
+
+    database
+        .prepare(
+            "UPDATE words SET lemma = ?, lemma_search = ?, pos = ?, learned = ?, explanations_zh = ?, metadata = ?, updated_at = ?
+             WHERE id = ?",
+        )
+        .bind(&[
+            JsValue::from_str(lemma),
+            JsValue::from_str(&lemma_search),
+            JsValue::from_str(&pos),
+            JsValue::from_f64(learned as f64),
+            JsValue::from_str(&explanations),
+            JsValue::from_str(&metadata),
+            JsValue::from_f64(now as f64),
+            JsValue::from_str(id),
+        ])?
+        .run()
+        .await?;
+
+    get_word(env, id).await
+}
+
+async fn create_link(mut req: Request, env: &Env) -> Result<Response> {
+    let body: LinkBody = match req.json().await {
+        Ok(b) => b,
+        Err(_) => return json_err(400, "invalid JSON body"),
+    };
+    let relation = body.relation.unwrap_or_else(|| "translation".into());
+    let database = db(env)?;
+    insert_link(&database, &body.from_word_id, &body.to_word_id, &relation).await?;
+    crate::json_response(
+        200,
+        &json!({ "ok": true, "from_word_id": body.from_word_id, "to_word_id": body.to_word_id, "relation": relation }),
+    )
+}
+
+async fn delete_link(mut req: Request, env: &Env) -> Result<Response> {
+    let body: LinkBody = match req.json().await {
+        Ok(b) => b,
+        Err(_) => return json_err(400, "invalid JSON body"),
+    };
+    let relation = body.relation.unwrap_or_else(|| "translation".into());
+    let database = db(env)?;
+    database
+        .prepare(
+            "DELETE FROM word_links WHERE from_word_id = ? AND to_word_id = ? AND relation = ?",
+        )
+        .bind(&[
+            JsValue::from_str(&body.from_word_id),
+            JsValue::from_str(&body.to_word_id),
+            JsValue::from_str(&relation),
+        ])?
+        .run()
+        .await?;
+    crate::json_response(200, &json!({ "ok": true }))
+}
+
+fn parse_csv_line(line: &str) -> Vec<String> {
+    let mut fields = Vec::new();
+    let mut cur = String::new();
+    let mut in_quotes = false;
+    let mut chars = line.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '"' => {
+                if in_quotes && chars.peek() == Some(&'"') {
+                    cur.push('"');
+                    chars.next();
+                } else {
+                    in_quotes = !in_quotes;
+                }
+            }
+            ',' if !in_quotes => {
+                fields.push(cur.trim().to_string());
+                cur.clear();
+            }
+            _ => cur.push(c),
+        }
+    }
+    fields.push(cur.trim().to_string());
+    fields
+}
+
+fn header_index(headers: &[String], names: &[&str]) -> Option<usize> {
+    headers.iter().position(|h| {
+        let n = h.trim().to_lowercase();
+        names.iter().any(|c| n == *c)
+    })
+}
+
+async fn upsert_de_word(
+    database: &D1Database,
+    lemma: &str,
+    pos: &str,
+    learned: bool,
+    explanations_zh: &[String],
+    metadata: Value,
+) -> Result<String> {
+    let lemma_search = normalize_lemma_search(lemma);
+    let now = now_secs();
+    let explanations = serde_json::to_string(explanations_zh).unwrap_or_else(|_| "[]".into());
+    let meta_str = serde_json::to_string(&metadata).unwrap_or_else(|_| "{}".into());
+
+    if let Some(existing) = find_word(database, "de", &lemma_search, pos).await? {
+        database
+            .prepare(
+                "UPDATE words SET lemma = ?, learned = ?, explanations_zh = ?, metadata = ?, updated_at = ?
+                 WHERE id = ?",
+            )
+            .bind(&[
+                JsValue::from_str(lemma),
+                JsValue::from_f64(if learned { 1.0 } else { 0.0 }),
+                JsValue::from_str(&explanations),
+                JsValue::from_str(&meta_str),
+                JsValue::from_f64(now as f64),
+                JsValue::from_str(&existing.id),
+            ])?
+            .run()
+            .await?;
+        return Ok(existing.id);
+    }
+
+    let id = new_id("w");
+    database
+        .prepare(
+            "INSERT INTO words (id, language, lemma, lemma_search, pos, learned, explanations_zh, metadata, created_at, updated_at)
+             VALUES (?, 'de', ?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(&[
+            JsValue::from_str(&id),
+            JsValue::from_str(lemma),
+            JsValue::from_str(&lemma_search),
+            JsValue::from_str(pos),
+            JsValue::from_f64(if learned { 1.0 } else { 0.0 }),
+            JsValue::from_str(&explanations),
+            JsValue::from_str(&meta_str),
+            JsValue::from_f64(now as f64),
+            JsValue::from_f64(now as f64),
+        ])?
+        .run()
+        .await?;
+    Ok(id)
+}
+
+async fn upsert_en_and_link(
+    database: &D1Database,
+    de_id: &str,
+    en_lemma: &str,
+    pos: &str,
+) -> Result<()> {
+    let lemma = en_lemma.trim();
+    if lemma.is_empty() {
+        return Ok(());
+    }
+    // Strip leading "to " for verbs when storing search, but keep display lemma.
+    let lemma_search = normalize_lemma_search(lemma);
+    let now = now_secs();
+
+    let en_id = if let Some(existing) = find_word(database, "en", &lemma_search, pos).await? {
+        existing.id
+    } else {
+        let id = new_id("w");
+        database
+            .prepare(
+                "INSERT INTO words (id, language, lemma, lemma_search, pos, learned, explanations_zh, metadata, created_at, updated_at)
+                 VALUES (?, 'en', ?, ?, ?, 0, '[]', '{}', ?, ?)",
+            )
+            .bind(&[
+                JsValue::from_str(&id),
+                JsValue::from_str(lemma),
+                JsValue::from_str(&lemma_search),
+                JsValue::from_str(pos),
+                JsValue::from_f64(now as f64),
+                JsValue::from_f64(now as f64),
+            ])?
+            .run()
+            .await?;
+        id
+    };
+
+    insert_link(database, de_id, &en_id, "translation").await
+}
+
+async fn import_csv(mut req: Request, env: &Env) -> Result<Response> {
+    let body: ImportBody = match req.json().await {
+        Ok(b) => b,
+        Err(_) => return json_err(400, "invalid JSON body"),
+    };
+    let pos = body.pos.trim().to_lowercase();
+    if !matches!(pos.as_str(), "verb" | "noun" | "adjective") {
+        return json_err(400, "pos must be verb, noun, or adjective");
+    }
+
+    let lines: Vec<&str> = body
+        .csv
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    if lines.len() < 2 {
+        return json_err(400, "CSV must include a header and at least one row");
+    }
+
+    let headers = parse_csv_line(lines[0]);
+    let remembered_i = header_index(&headers, &["remembered", "learned"]);
+    let word_i = header_index(&headers, &["word", "lemma", "german"]);
+    let Some(word_i) = word_i else {
+        return json_err(400, "CSV missing word column");
+    };
+
+    let en_i = header_index(
+        &headers,
+        &["english meaning", "meaning", "english", "en"],
+    );
+    let zh_i = header_index(
+        &headers,
+        &["chinese meaning", "含义", "解释", "chinese", "zh"],
+    );
+    let participle_i = header_index(&headers, &["partizip ii", "participle", "participle_ii"]);
+    let verb_type_i = header_index(&headers, &["verb type", "verb_type", "type"]);
+    let gender_i = header_index(&headers, &["gender", "artikel", "article"]);
+    let plural_i = header_index(&headers, &["plural", "pluralform"]);
+
+    let database = db(env)?;
+    let mut imported = 0u32;
+    let mut linked_en = 0u32;
+    let mut errors: Vec<String> = Vec::new();
+
+    for (idx, line) in lines.iter().skip(1).enumerate() {
+        let row_num = idx + 2;
+        let cols = parse_csv_line(line);
+        let lemma = cols.get(word_i).map(|s| s.as_str()).unwrap_or("").trim();
+        if lemma.is_empty() {
+            continue;
+        }
+
+        let learned = remembered_i
+            .and_then(|i| cols.get(i))
+            .map(|s| parse_boolish(s))
+            .unwrap_or(false);
+
+        let en_raw = en_i.and_then(|i| cols.get(i)).cloned().unwrap_or_default();
+        let zh_raw = zh_i.and_then(|i| cols.get(i)).cloned().unwrap_or_default();
+        let explanations_zh = split_slash_parts(&zh_raw);
+        let en_parts = split_slash_parts(&en_raw);
+
+        let mut metadata = json!({});
+        if pos == "verb" {
+            if let Some(i) = participle_i {
+                if let Some(v) = cols.get(i).map(|s| s.trim()).filter(|s| !s.is_empty()) {
+                    metadata["participle_ii"] = json!(v);
+                }
+            }
+            if let Some(i) = verb_type_i {
+                if let Some(v) = cols.get(i).map(|s| s.trim()).filter(|s| !s.is_empty()) {
+                    let lower = v.to_lowercase();
+                    let vt = if lower.contains("stark") {
+                        "starke"
+                    } else if lower.contains("schwach") {
+                        "schwache"
+                    } else {
+                        &lower
+                    };
+                    metadata["verb_type"] = json!(vt);
+                }
+            }
+            if let Some((prefix, _)) = lemma.split_once('/') {
+                if !prefix.is_empty() {
+                    metadata["separable_prefix"] = json!(prefix);
+                }
+            }
+        } else if pos == "noun" {
+            if let Some(i) = gender_i {
+                if let Some(v) = cols.get(i).map(|s| s.trim().to_lowercase()).filter(|s| !s.is_empty())
+                {
+                    metadata["gender"] = json!(v);
+                }
+            }
+            if let Some(i) = plural_i {
+                if let Some(v) = cols.get(i).map(|s| s.trim()).filter(|s| !s.is_empty()) {
+                    metadata["plural"] = json!(v);
+                }
+            }
+        }
+
+        match upsert_de_word(&database, lemma, &pos, learned, &explanations_zh, metadata).await {
+            Ok(de_id) => {
+                imported += 1;
+                for en in &en_parts {
+                    // Drop leading "to " noise optionally kept in lemma
+                    if let Err(e) = upsert_en_and_link(&database, &de_id, en, &pos).await {
+                        errors.push(format!("row {row_num} EN link '{en}': {e}"));
+                    } else {
+                        linked_en += 1;
+                    }
+                }
+            }
+            Err(e) => errors.push(format!("row {row_num} ({lemma}): {e}")),
+        }
+    }
+
+    crate::json_response(
+        200,
+        &json!({
+            "imported": imported,
+            "linked_en": linked_en,
+            "errors": errors,
+        }),
+    )
+}
+
+async fn wiktionary_proxy(req: &Request, env: &Env) -> Result<Response> {
+    let url = req.url()?;
+    let lemma = url
+        .query_pairs()
+        .find(|(k, _)| k == "lemma")
+        .map(|(_, v)| v.to_string())
+        .unwrap_or_default();
+    let lang = url
+        .query_pairs()
+        .find(|(k, _)| k == "lang")
+        .map(|(_, v)| v.to_string())
+        .unwrap_or_else(|| "de".into());
+    let want_candidates = url
+        .query_pairs()
+        .any(|(k, v)| k == "candidates" && (v == "1" || v == "true"));
+
+    if lemma.trim().is_empty() {
+        return json_err(400, "lemma required");
+    }
+
+    let clean = lemma.replace('/', "");
+    let encoded = urlencoding_encode(&clean);
+    let wiki_lang = match lang.as_str() {
+        "de" => "de",
+        "en" => "en",
+        "ja" => "ja",
+        _ => "en",
+    };
+
+    // Definitions from language-specific Wiktionary REST (when available).
+    let def_url = format!(
+        "https://{wiki_lang}.wiktionary.org/api/rest_v1/page/definition/{encoded}"
+    );
+    let en_def_url = format!("https://en.wiktionary.org/api/rest_v1/page/definition/{encoded}");
+
+    let mut definitions = Value::Null;
+    let mut examples: Vec<String> = Vec::new();
+    let mut audio: Vec<String> = Vec::new();
+
+    if let Ok(mut resp) = Fetch::Url(def_url.parse()?).send().await {
+        if resp.status_code() >= 200 && resp.status_code() < 300 {
+            if let Ok(body) = resp.json::<Value>().await {
+                definitions = body.clone();
+                collect_examples_and_audio(&body, &mut examples, &mut audio);
+            }
+        }
+    }
+
+    // Also try English Wiktionary for glosses of foreign lemmas.
+    let mut en_definitions = Value::Null;
+    if wiki_lang != "en" {
+        if let Ok(mut resp) = Fetch::Url(en_def_url.parse()?).send().await {
+            if resp.status_code() >= 200 && resp.status_code() < 300 {
+                if let Ok(body) = resp.json::<Value>().await {
+                    en_definitions = body.clone();
+                    collect_examples_and_audio(&body, &mut examples, &mut audio);
+                }
+            }
+        }
+    }
+
+    let mut candidates: Vec<Value> = Vec::new();
+    if want_candidates {
+        let is_admin = require_admin(env, req).is_ok();
+        if is_admin {
+            // MediaWiki search on English Wiktionary for candidate EN lemmas.
+            let search_url = format!(
+                "https://en.wiktionary.org/w/api.php?action=query&list=search&srsearch={encoded}&srlimit=8&format=json&origin=*"
+            );
+            if let Ok(mut resp) = Fetch::Url(search_url.parse()?).send().await {
+                if let Ok(body) = resp.json::<Value>().await {
+                    if let Some(arr) = body.pointer("/query/search").and_then(|v| v.as_array()) {
+                        for item in arr {
+                            if let Some(title) = item.get("title").and_then(|t| t.as_str()) {
+                                // Skip non-main namespace and the German lemma itself when identical.
+                                if title.contains(':') {
+                                    continue;
+                                }
+                                candidates.push(json!({
+                                    "lemma": title,
+                                    "language": "en",
+                                    "source": "wiktionary_search",
+                                }));
+                            }
+                        }
+                    }
+                }
+            }
+            // Extract short gloss-like strings from EN definitions as soft candidates.
+            extract_gloss_candidates(&en_definitions, &mut candidates);
+            extract_gloss_candidates(&definitions, &mut candidates);
+        }
+    }
+
+    crate::json_response(
+        200,
+        &json!({
+            "lemma": lemma,
+            "language": lang,
+            "definitions": definitions,
+            "en_definitions": en_definitions,
+            "examples": examples,
+            "audio": audio,
+            "candidates": candidates,
+        }),
+    )
+}
+
+fn urlencoding_encode(s: &str) -> String {
+    let mut out = String::new();
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(b as char)
+            }
+            b' ' => out.push_str("%20"),
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+
+fn collect_examples_and_audio(body: &Value, examples: &mut Vec<String>, audio: &mut Vec<String>) {
+    fn walk(v: &Value, examples: &mut Vec<String>, audio: &mut Vec<String>) {
+        match v {
+            Value::Object(map) => {
+                if let Some(Value::String(ex)) = map.get("example") {
+                    if examples.len() < 12 {
+                        examples.push(ex.clone());
+                    }
+                }
+                if let Some(Value::Array(arr)) = map.get("examples") {
+                    for item in arr {
+                        if let Value::String(ex) = item {
+                            if examples.len() < 12 {
+                                examples.push(ex.clone());
+                            }
+                        }
+                    }
+                }
+                if let Some(Value::String(url)) = map.get("url") {
+                    if url.contains(".ogg") || url.contains(".mp3") || url.contains("upload.wikimedia")
+                    {
+                        if audio.len() < 6 {
+                            audio.push(url.clone());
+                        }
+                    }
+                }
+                for val in map.values() {
+                    walk(val, examples, audio);
+                }
+            }
+            Value::Array(arr) => {
+                for item in arr {
+                    walk(item, examples, audio);
+                }
+            }
+            _ => {}
+        }
+    }
+    walk(body, examples, audio);
+}
+
+fn extract_gloss_candidates(body: &Value, candidates: &mut Vec<Value>) {
+    fn walk(v: &Value, candidates: &mut Vec<Value>) {
+        match v {
+            Value::Object(map) => {
+                if let Some(Value::String(def)) = map.get("definition") {
+                    // Pull simple English-looking tokens from definition HTML/text.
+                    let plain = strip_tags(def);
+                    for part in plain.split(&[':', ';', ',', '('][..]) {
+                        let t = part.trim();
+                        if t.len() >= 2
+                            && t.len() <= 40
+                            && t.chars().all(|c| c.is_ascii_alphabetic() || c == ' ' || c == '-')
+                            && t.chars().any(|c| c.is_ascii_alphabetic())
+                        {
+                            let lemma = t.trim().to_string();
+                            if !candidates.iter().any(|c| c["lemma"] == lemma) && candidates.len() < 16
+                            {
+                                candidates.push(json!({
+                                    "lemma": lemma,
+                                    "language": "en",
+                                    "source": "wiktionary_gloss",
+                                }));
+                            }
+                        }
+                    }
+                }
+                for val in map.values() {
+                    walk(val, candidates);
+                }
+            }
+            Value::Array(arr) => {
+                for item in arr {
+                    walk(item, candidates);
+                }
+            }
+            _ => {}
+        }
+    }
+    walk(body, candidates);
+}
+
+fn strip_tags(s: &str) -> String {
+    let mut out = String::new();
+    let mut in_tag = false;
+    for c in s.chars() {
+        match c {
+            '<' => in_tag = true,
+            '>' => in_tag = false,
+            _ if !in_tag => out.push(c),
+            _ => {}
+        }
+    }
+    out
+}

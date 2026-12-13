@@ -1,10 +1,11 @@
 mod auth;
 mod credentials;
+mod languages;
 
 use api_zhongli_shared::{
     is_auth_assertion_options_path, is_auth_register_path, is_auth_session_path,
-    is_auth_verify_path, is_credentials_path, is_write_credentials_path, ErrorResponse,
-    CORS_ALLOW_HEADERS, CORS_ALLOW_METHODS, CORS_ALLOW_ORIGIN,
+    is_auth_verify_path, is_credentials_path, is_languages_path, is_write_credentials_path,
+    ErrorResponse, CORS_ALLOW_HEADERS, CORS_ALLOW_METHODS, CORS_ALLOW_ORIGIN,
 };
 use worker::*;
 
@@ -24,9 +25,14 @@ async fn fetch(mut req: Request, env: Env, _ctx: Context) -> Result<Response> {
             || is_auth_assertion_options_path(&path)
             || is_auth_verify_path(&path)
             || is_auth_session_path(&path)
-            || is_auth_register_path(&path))
+            || is_auth_register_path(&path)
+            || is_languages_path(&path))
     {
         return cors_preflight();
+    }
+
+    if is_languages_path(&path) {
+        return languages::handle(req, env, &path, method).await;
     }
 
     if is_auth_register_path(&path) && method == Method::Get {
@@ -109,7 +115,7 @@ fn cors_preflight() -> Result<Response> {
     Ok(Response::empty()?.with_status(204).with_headers(headers))
 }
 
-fn json_response<T: serde::Serialize>(status: u16, body: &T) -> Result<Response> {
+pub(crate) fn json_response<T: serde::Serialize>(status: u16, body: &T) -> Result<Response> {
     let mut headers = Headers::new();
     headers.set("Content-Type", "application/json")?;
     apply_cors(&mut headers)?;

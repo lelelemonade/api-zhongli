@@ -5,6 +5,7 @@ Credentials API for the personal site stickers flow. Cloudflare Worker only:
 - Mints short-lived **R2** credentials (S3-compatible) for bucket `storage-zhongli`
 - Public `POST /` / `POST /api-zhongli` → **read-only**
 - Write credentials require a passkey session (`/auth/*` + `POST /write`)
+- Languages vocabulary lives in Cloudflare D1 (`LanguagesDB` / `zhongli-languages`) behind `/languages/*`
 
 See [docs/CLOUDFLARE.md](docs/CLOUDFLARE.md) for setup, secrets, and deploy.
 

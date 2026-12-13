@@ -57,6 +57,13 @@ pub fn is_auth_session_path(path: &str) -> bool {
     matches!(path, "/auth/session" | "/auth/session/")
 }
 
+/// Languages vocabulary API (D1-backed).
+pub fn is_languages_path(path: &str) -> bool {
+    path == "/languages"
+        || path == "/languages/"
+        || path.starts_with("/languages/")
+}
+
 pub const CORS_ALLOW_ORIGIN: &str = "*";
-pub const CORS_ALLOW_METHODS: &str = "GET, POST, OPTIONS";
+pub const CORS_ALLOW_METHODS: &str = "GET, POST, PATCH, DELETE, OPTIONS";
 pub const CORS_ALLOW_HEADERS: &str = "Content-Type, Authorization";

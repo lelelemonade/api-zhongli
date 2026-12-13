@@ -23,8 +23,12 @@ Response contract for the frontend:
 | `POST` | `/auth/verify` → verify assertion, return session token |
 | `GET` | `/auth/session` → check Bearer session |
 | `GET` | `/auth/register` → one-time helper page that prints `WEBAUTHN_CREDENTIAL_JSON` |
+| `GET` | `/languages/stats`, `/languages/words`, `/languages/words/:id`, `/languages/wiktionary` → public vocabulary read |
+| `POST` / `PATCH` / `DELETE` | `/languages/*` mutating routes → admin Bearer session (import, links, learned, create) |
 
 Credentials come from the [R2 Temporary Credentials API](https://developers.cloudflare.com/api/resources/r2/subresources/temporary_credentials/methods/create/), scoped to `R2_PREFIX` (default `stickers/`). Public callers only get read; write requires a passkey-backed session.
+
+**Languages D1:** binding `LanguagesDB` → database `zhongli-languages`. Apply migrations with `cd cloudflare && npx wrangler d1 migrations apply zhongli-languages --remote`. Stores lemmas, Chinese glosses, grammar metadata, and translation links only — definitions/audio are proxied from Wiktionary.
 
 The site talks to R2 with the S3-compatible API (`@aws-sdk/client-s3` in the browser). That SDK is a protocol client pointed at `*.r2.cloudflarestorage.com` — there is no Amazon AWS backend in this repo.
 
