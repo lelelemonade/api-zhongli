@@ -239,6 +239,9 @@ pub async fn handle(req: Request, env: Env, path: &str, method: Method) -> Resul
     }
 
     if path == "/languages/translate" && method == Method::Post {
+        if let Err((code, err)) = require_admin(&env, &req) {
+            return json_err(code, err);
+        }
         return translate_texts(req, &env).await;
     }
 
