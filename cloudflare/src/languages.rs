@@ -57,6 +57,8 @@ pub struct LinkedWord {
     pub pos: String,
     pub learned: bool,
     pub direction: String,
+    #[serde(default)]
+    pub link_metadata: Value,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -105,6 +107,7 @@ pub struct LinkBody {
     pub from_word_id: String,
     pub to_word_id: String,
     pub relation: Option<String>,
+    pub metadata: Option<Value>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -493,11 +496,12 @@ async fn load_links(database: &D1Database, id: &str) -> Result<Vec<LinkedWord>> 
         pos: String,
         learned: i64,
         direction: String,
+        link_metadata: String,
     }
 
     let outbound = database
         .prepare(
-            "SELECT w.id, w.language, w.lemma, w.pos, w.learned, 'out' as direction
+            "SELECT w.id, w.language, w.lemma, w.pos, w.learned, 'out' as direction, COALESCE(l.metadata, '{}') as link_metadata
              FROM word_links l JOIN words w ON w.id = l.to_word_id
              WHERE l.from_word_id = ?",
         )
@@ -508,7 +512,7 @@ async fn load_links(database: &D1Database, id: &str) -> Result<Vec<LinkedWord>> 
 
     let inbound = database
         .prepare(
-            "SELECT w.id, w.language, w.lemma, w.pos, w.learned, 'in' as direction
+            "SELECT w.id, w.language, w.lemma, w.pos, w.learned, 'in' as direction, COALESCE(l.metadata, '{}') as link_metadata
              FROM word_links l JOIN words w ON w.id = l.from_word_id
              WHERE l.to_word_id = ?",
         )
@@ -519,6 +523,8 @@ async fn load_links(database: &D1Database, id: &str) -> Result<Vec<LinkedWord>> 
 
     let mut out = Vec::new();
     for r in outbound.into_iter().chain(inbound.into_iter()) {
+        let link_metadata =
+            serde_json::from_str(&r.link_metadata).unwrap_or(json!({}));
         out.push(LinkedWord {
             id: r.id,
             language: r.language,
@@ -526,6 +532,7 @@ async fn load_links(database: &D1Database, id: &str) -> Result<Vec<LinkedWord>> 
             pos: r.pos,
             learned: r.learned != 0,
             direction: r.direction,
+            link_metadata,
         });
     }
     Ok(out)
@@ -569,7 +576,7 @@ async fn create_word(mut req: Request, env: &Env) -> Result<Response> {
     if let Some(existing) = find_word(&database, &body.language, &lemma_search, &pos).await? {
         if let Some(links) = body.link_to {
             for to_id in links {
-                let _ = insert_link(&database, &existing.id, &to_id, "translation").await;
+                let _ = insert_link(&database, &existing.id, &to_id, "translation", None).await;
             }
         }
         let links = load_links(&database, &existing.id).await?;
@@ -605,7 +612,7 @@ async fn create_word(mut req: Request, env: &Env) -> Result<Response> {
 
     if let Some(links) = body.link_to {
         for to_id in links {
-            let _ = insert_link(&database, &id, &to_id, "translation").await;
+            let _ = insert_link(&database, &id, &to_id, "translation", None).await;
         }
     }
 
@@ -637,22 +644,27 @@ async fn insert_link(
     from_id: &str,
     to_id: &str,
     relation: &str,
+    metadata: Option<&Value>,
 ) -> Result<()> {
     if from_id == to_id {
         return Ok(());
     }
     let id = new_id("l");
     let now = now_secs();
+    let meta_str = metadata
+        .map(|v| serde_json::to_string(v).unwrap_or_else(|_| "{}".into()))
+        .unwrap_or_else(|| "{}".into());
     let _ = database
         .prepare(
-            "INSERT OR IGNORE INTO word_links (id, from_word_id, to_word_id, relation, created_at)
-             VALUES (?, ?, ?, ?, ?)",
+            "INSERT OR IGNORE INTO word_links (id, from_word_id, to_word_id, relation, metadata, created_at)
+             VALUES (?, ?, ?, ?, ?, ?)",
         )
         .bind(&[
             JsValue::from_str(&id),
             JsValue::from_str(from_id),
             JsValue::from_str(to_id),
             JsValue::from_str(relation),
+            JsValue::from_str(&meta_str),
             JsValue::from_f64(now as f64),
         ])?
         .run()
@@ -743,7 +755,14 @@ async fn create_link(mut req: Request, env: &Env) -> Result<Response> {
     };
     let relation = body.relation.unwrap_or_else(|| "translation".into());
     let database = db(env)?;
-    insert_link(&database, &body.from_word_id, &body.to_word_id, &relation).await?;
+    insert_link(
+        &database,
+        &body.from_word_id,
+        &body.to_word_id,
+        &relation,
+        body.metadata.as_ref(),
+    )
+    .await?;
     crate::json_response(
         200,
         &json!({ "ok": true, "from_word_id": body.from_word_id, "to_word_id": body.to_word_id, "relation": relation }),
@@ -985,7 +1004,7 @@ async fn upsert_en_and_link(
         id
     };
 
-    insert_link(database, de_id, &en_id, "translation").await
+    insert_link(database, de_id, &en_id, "translation", None).await
 }
 
 async fn import_csv(mut req: Request, env: &Env) -> Result<Response> {
