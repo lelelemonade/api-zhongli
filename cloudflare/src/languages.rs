@@ -850,38 +850,44 @@ async fn apply_frequency_ranks(mut req: Request, env: &Env) -> Result<Response> 
     }
 
     let database = db(env)?;
-    let mut updated = 0u32;
+    let now = now_secs() as f64;
+    let mut statements = Vec::with_capacity(body.ranks.len());
     for (lemma_search, rank) in &body.ranks {
         let key = normalize_lemma_search(lemma_search);
         if key.is_empty() || *rank < 1 {
             continue;
         }
-        let hit = database
-            .prepare("SELECT id FROM words WHERE language = ? AND lemma_search = ? LIMIT 1")
-            .bind(&[
-                JsValue::from_str(&body.language),
-                JsValue::from_str(&key),
-            ])?
-            .first::<IdOnly>(None)
-            .await?;
-        if hit.is_none() {
-            continue;
-        }
-        database
-            .prepare(
-                "UPDATE words SET frequency_rank = ?, updated_at = ?
-                 WHERE language = ? AND lemma_search = ?",
-            )
-            .bind(&[
-                JsValue::from_f64(*rank as f64),
-                JsValue::from_f64(now_secs() as f64),
-                JsValue::from_str(&body.language),
-                JsValue::from_str(&key),
-            ])?
-            .run()
-            .await?;
-        updated += 1;
+        // One UPDATE per lemma — batched below so the Worker stays under CPU limits.
+        statements.push(
+            database
+                .prepare(
+                    "UPDATE words SET frequency_rank = ?, updated_at = ?
+                     WHERE language = ? AND lemma_search = ?",
+                )
+                .bind(&[
+                    JsValue::from_f64(*rank as f64),
+                    JsValue::from_f64(now),
+                    JsValue::from_str(&body.language),
+                    JsValue::from_str(&key),
+                ])?,
+        );
     }
+
+    let updated = if statements.is_empty() {
+        0u32
+    } else {
+        let results = database.batch(statements).await?;
+        results
+            .iter()
+            .map(|r| {
+                r.meta()
+                    .ok()
+                    .flatten()
+                    .and_then(|m| m.changes.or(m.rows_written))
+                    .unwrap_or(0)
+            })
+            .sum::<usize>() as u32
+    };
 
     crate::json_response(
         200,
@@ -890,12 +896,6 @@ async fn apply_frequency_ranks(mut req: Request, env: &Env) -> Result<Response> 
             "submitted": body.ranks.len(),
         }),
     )
-}
-
-#[derive(Deserialize)]
-struct IdOnly {
-    #[allow(dead_code)]
-    id: String,
 }
 
 async fn upsert_en_and_link(

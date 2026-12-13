@@ -9,6 +9,7 @@
  *
  * Usage:
  *   FREQUENCY_TOKEN=… node cloudflare/scripts/backfill-frequency.mjs [--lang de] [--api https://api.zhongli.dev]
+ *   FREQUENCY_TOKEN=… node cloudflare/scripts/backfill-frequency.mjs --lang en --batch 20
  */
 import { readFileSync, existsSync, writeFileSync, mkdirSync } from 'node:fs';
 import { join, dirname } from 'node:path';
@@ -27,7 +28,9 @@ function flag(name, fallback) {
 const API = flag('api', process.env.LANGUAGES_API || 'https://api.zhongli.dev');
 const LANG = flag('lang', 'de');
 const TOKEN = flag('token', process.env.FREQUENCY_TOKEN || '');
-const BATCH = Number(flag('batch', '60'));
+// Keep batches small: sequential D1 updates burn Worker CPU; even with D1.batch, stay conservative.
+const BATCH = Number(flag('batch', '25'));
+const RETRIES = Number(flag('retries', '5'));
 
 if (!TOKEN) {
   console.error('Missing admin token. Set FREQUENCY_TOKEN or pass --token');
@@ -46,6 +49,10 @@ function normalizeLemmaSearch(lemma) {
     .replace(/\//g, '')
     .split(/\s+/)
     .join(' ');
+}
+
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
 async function loadFreqList(lang) {
@@ -90,17 +97,29 @@ async function fetchAllWords(lang) {
 }
 
 async function postRanks(language, ranksObj) {
-  const res = await fetch(`${API}/languages/frequency`, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      Authorization: `Bearer ${TOKEN}`,
-    },
-    body: JSON.stringify({ language, ranks: ranksObj }),
-  });
-  const body = await res.json().catch(() => ({}));
-  if (!res.ok) throw new Error(body.error || `frequency update failed: ${res.status}`);
-  return body;
+  let lastErr = null;
+  for (let attempt = 1; attempt <= RETRIES; attempt += 1) {
+    const res = await fetch(`${API}/languages/frequency`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${TOKEN}`,
+      },
+      body: JSON.stringify({ language, ranks: ranksObj }),
+    });
+    const body = await res.json().catch(() => ({}));
+    if (res.ok) return body;
+
+    lastErr = new Error(body.error || `frequency update failed: ${res.status}`);
+    // 503 often means Worker CPU limit — backoff and retry smaller pressure.
+    if (res.status !== 503 && res.status !== 429 && res.status < 500) {
+      throw lastErr;
+    }
+    const waitMs = Math.min(8_000, 400 * 2 ** (attempt - 1));
+    console.warn(`  retry ${attempt}/${RETRIES} after ${res.status}; waiting ${waitMs}ms`);
+    await sleep(waitMs);
+  }
+  throw lastErr;
 }
 
 const freq = await loadFreqList(LANG);
@@ -110,6 +129,7 @@ console.log(`Loaded ${words.length} ${LANG} words; frequency list size ${freq.si
 const updates = new Map();
 let exact = 0;
 let fallback = 0;
+let already = 0;
 for (const w of words) {
   const key = normalizeLemmaSearch(w.lemma);
   let rank = freq.get(key);
@@ -124,10 +144,18 @@ for (const w of words) {
       fallback += 1;
     }
   }
-  if (rank != null) updates.set(key, rank);
+  if (rank == null) continue;
+  // Skip rows already set to the target rank (safe re-runs after partial failure).
+  if (w.frequency_rank === rank) {
+    already += 1;
+    continue;
+  }
+  updates.set(key, rank);
 }
 
-console.log(`Matched exact=${exact} fallback=${fallback} unmatched=${words.length - exact - fallback}`);
+console.log(
+  `Matched exact=${exact} fallback=${fallback} unmatched=${words.length - exact - fallback} already=${already} todo=${updates.size}`,
+);
 
 const entries = [...updates.entries()];
 let updated = 0;
@@ -136,5 +164,7 @@ for (let i = 0; i < entries.length; i += BATCH) {
   const result = await postRanks(LANG, chunk);
   updated += result.updated || 0;
   console.log(`Batch ${Math.floor(i / BATCH) + 1}: updated ${result.updated}`);
+  // Brief pause between batches to avoid CPU-limit cascades on the Worker.
+  if (i + BATCH < entries.length) await sleep(150);
 }
 console.log(`Done. Rows touched≈${updated}`);
