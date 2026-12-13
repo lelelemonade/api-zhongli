@@ -25,6 +25,9 @@ pub struct WordRow {
     pub explanations_zh: String,
     pub metadata: String,
     pub frequency_rank: Option<i64>,
+    /// 1 when admin finished audit / approved fixes for this word.
+    #[serde(default)]
+    pub fixed: i64,
     pub created_at: i64,
     pub updated_at: i64,
 }
@@ -40,6 +43,8 @@ pub struct WordOut {
     pub metadata: Value,
     /// 1 = most common in corpus; null when unknown.
     pub frequency_rank: Option<i64>,
+    /// True after admin reviewed/approved audit proposals.
+    pub fixed: bool,
     pub created_at: i64,
     pub updated_at: i64,
 }
@@ -81,6 +86,7 @@ pub struct PatchWordBody {
     pub explanations_zh: Option<Vec<String>>,
     pub metadata: Option<Value>,
     pub frequency_rank: Option<i64>,
+    pub fixed: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -170,12 +176,13 @@ fn word_out(row: &WordRow) -> WordOut {
         explanations_zh,
         metadata,
         frequency_rank: row.frequency_rank,
+        fixed: row.fixed != 0,
         created_at: row.created_at,
         updated_at: row.updated_at,
     }
 }
 
-const WORD_SELECT: &str = "SELECT id, language, lemma, lemma_search, pos, learned, explanations_zh, metadata, frequency_rank, created_at, updated_at FROM words";
+const WORD_SELECT: &str = "SELECT id, language, lemma, lemma_search, pos, learned, explanations_zh, metadata, frequency_rank, fixed, created_at, updated_at FROM words";
 
 fn require_admin(env: &Env, req: &Request) -> std::result::Result<(), (u16, String)> {
     let authorization = req.headers().get("Authorization").ok().flatten();
@@ -245,15 +252,23 @@ pub async fn handle(req: Request, env: Env, path: &str, method: Method) -> Resul
         return translate_texts(req, &env).await;
     }
 
-    if let Some(id) = path.strip_prefix("/languages/words/") {
-        if !id.is_empty() && !id.contains('/') {
+    if let Some(rest) = path.strip_prefix("/languages/words/") {
+        if let Some(id) = rest.strip_suffix("/audit") {
+            if !id.is_empty() && !id.contains('/') && method == Method::Get {
+                if let Err((code, err)) = require_admin(&env, &req) {
+                    return json_err(code, err);
+                }
+                return audit_word(&env, id).await;
+            }
+        }
+        if !rest.is_empty() && !rest.contains('/') {
             match method {
-                Method::Get => return get_word(&env, id).await,
+                Method::Get => return get_word(&env, rest).await,
                 Method::Patch => {
                     if let Err((code, err)) = require_admin(&env, &req) {
                         return json_err(code, err);
                     }
-                    return patch_word(req, &env, id).await;
+                    return patch_word(req, &env, rest).await;
                 }
                 _ => {}
             }
@@ -667,11 +682,15 @@ async fn patch_word(mut req: Request, env: &Env, id: &str) -> Result<Response> {
         existing.metadata.clone()
     };
     let frequency_rank = body.frequency_rank.or(existing.frequency_rank);
+    let fixed = body
+        .fixed
+        .map(|b| if b { 1i64 } else { 0 })
+        .unwrap_or(existing.fixed);
     let now = now_secs();
 
     database
         .prepare(
-            "UPDATE words SET lemma = ?, lemma_search = ?, pos = ?, learned = ?, explanations_zh = ?, metadata = ?, frequency_rank = ?, updated_at = ?
+            "UPDATE words SET lemma = ?, lemma_search = ?, pos = ?, learned = ?, explanations_zh = ?, metadata = ?, frequency_rank = ?, fixed = ?, updated_at = ?
              WHERE id = ?",
         )
         .bind(&[
@@ -685,6 +704,7 @@ async fn patch_word(mut req: Request, env: &Env, id: &str) -> Result<Response> {
                 Some(r) => JsValue::from_f64(r as f64),
                 None => JsValue::NULL,
             },
+            JsValue::from_f64(fixed as f64),
             JsValue::from_f64(now as f64),
             JsValue::from_str(id),
         ])?
@@ -1611,6 +1631,539 @@ async fn translate_texts(mut req: Request, env: &Env) -> Result<Response> {
         &json!({
             "translations": translations,
             "to": to,
+        }),
+    )
+}
+
+const AZURE_DICTIONARY_LOOKUP_URL: &str =
+    "https://api.cognitive.microsofttranslator.com/dictionary/lookup?api-version=3.0";
+
+fn map_dwds_pos(wortart: &str) -> Option<&'static str> {
+    let w = wortart.to_lowercase();
+    if w.contains("substantiv") || w.contains("nomen") {
+        Some("noun")
+    } else if w.contains("verb") {
+        Some("verb")
+    } else if w.contains("adjektiv") || w.contains("adj") {
+        Some("adjective")
+    } else {
+        None
+    }
+}
+
+fn normalize_gender_token(raw: &str) -> Option<&'static str> {
+    match raw.trim().to_lowercase().as_str() {
+        "m" | "maskulin" | "masculine" | "der" => Some("m"),
+        "f" | "feminin" | "feminine" | "die" => Some("f"),
+        "n" | "neutrum" | "neuter" | "das" => Some("n"),
+        _ => None,
+    }
+}
+
+fn metadata_string(meta: &Value, key: &str) -> Option<String> {
+    meta.get(key).and_then(|v| match v {
+        Value::String(s) if !s.trim().is_empty() => Some(s.trim().to_string()),
+        _ => None,
+    })
+}
+
+fn zh_lists_equivalent(current: &[String], proposed: &[String]) -> bool {
+    let norm = |items: &[String]| -> Vec<String> {
+        items
+            .iter()
+            .map(|s| s.split_whitespace().collect::<Vec<_>>().join(""))
+            .filter(|s| !s.is_empty())
+            .collect()
+    };
+    norm(current) == norm(proposed)
+}
+
+async fn fetch_json_get(url: &str) -> Option<Value> {
+    let headers = Headers::new();
+    let _ = headers.set("User-Agent", WIKTIONARY_USER_AGENT);
+    let _ = headers.set("Accept", "application/json");
+    let request = Request::new_with_init(
+        url,
+        RequestInit::new()
+            .with_method(Method::Get)
+            .with_headers(headers),
+    )
+    .ok()?;
+    let mut resp = Fetch::Request(request).send().await.ok()?;
+    if resp.status_code() < 200 || resp.status_code() >= 300 {
+        return None;
+    }
+    resp.json::<Value>().await.ok()
+}
+
+async fn fetch_de_wiktionary_grammar(lemma: &str) -> (Option<String>, Option<String>) {
+    let encoded = urlencoding_encode(&lemma.replace('/', ""));
+    let url = format!(
+        "https://de.wiktionary.org/w/api.php?action=parse&page={encoded}&prop=wikitext&format=json&redirects=1"
+    );
+    let body = match fetch_json_get(&url).await {
+        Some(v) => v,
+        None => return (None, None),
+    };
+    let wikitext = body
+        .pointer("/parse/wikitext/*")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let mut gender: Option<String> = None;
+    let mut plural: Option<String> = None;
+    for token in ["Genus=", "Genus 1=", "Genus1="] {
+        if let Some(rest) = wikitext.split(token).nth(1) {
+            let raw = rest.split(|c: char| c == '|' || c == '}' || c == '\n').next().unwrap_or("");
+            if let Some(g) = normalize_gender_token(raw) {
+                gender = Some(g.to_string());
+                break;
+            }
+        }
+    }
+    for token in ["Nominativ Plural=", "Nominativ Plural 1=", "Plural="] {
+        if let Some(rest) = wikitext.split(token).nth(1) {
+            let raw = rest
+                .split(|c: char| c == '|' || c == '}' || c == '\n')
+                .next()
+                .unwrap_or("")
+                .trim();
+            if !raw.is_empty() && raw != "—" && raw != "-" && !raw.contains("{{") {
+                plural = Some(raw.to_string());
+                break;
+            }
+        }
+    }
+    (gender, plural)
+}
+
+async fn azure_credentials(env: &Env) -> Option<(String, String)> {
+    let key = env.secret("AZURE_TRANSLATOR_KEY").ok()?.to_string();
+    let region = env
+        .secret("AZURE_TRANSLATOR_REGION")
+        .map(|v| v.to_string())
+        .ok()
+        .or_else(|| env.var("AZURE_TRANSLATOR_REGION").ok().map(|v| v.to_string()))
+        .unwrap_or_else(|| "global".into());
+    Some((key, region))
+}
+
+async fn azure_dictionary_lookup(
+    env: &Env,
+    from: &str,
+    to: &str,
+    text: &str,
+) -> Option<Vec<(String, f64)>> {
+    let text = text.trim();
+    if text.is_empty() {
+        return None;
+    }
+    let (key, region) = azure_credentials(env).await?;
+    let url = format!("{AZURE_DICTIONARY_LOOKUP_URL}&from={from}&to={to}");
+    let headers = Headers::new();
+    headers.set("Ocp-Apim-Subscription-Key", &key).ok()?;
+    headers.set("Ocp-Apim-Subscription-Region", &region).ok()?;
+    headers.set("Content-Type", "application/json").ok()?;
+    headers.set("User-Agent", WIKTIONARY_USER_AGENT).ok()?;
+    let body = json!([{ "Text": text }]);
+    let request = Request::new_with_init(
+        &url,
+        RequestInit::new()
+            .with_method(Method::Post)
+            .with_headers(headers)
+            .with_body(Some(JsValue::from_str(
+                &serde_json::to_string(&body).ok()?,
+            ))),
+    )
+    .ok()?;
+    let mut resp = Fetch::Request(request).send().await.ok()?;
+    if resp.status_code() < 200 || resp.status_code() >= 300 {
+        return None;
+    }
+    let azure_json: Value = resp.json().await.ok()?;
+    let translations = azure_json
+        .pointer("/0/translations")
+        .and_then(|v| v.as_array())?;
+    let mut out = Vec::new();
+    for item in translations.iter().take(6) {
+        let target = item
+            .get("displayTarget")
+            .or_else(|| item.get("normalizedTarget"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim();
+        if target.is_empty() {
+            continue;
+        }
+        let confidence = item.get("confidence").and_then(|v| v.as_f64()).unwrap_or(0.0);
+        out.push((target.to_string(), confidence));
+    }
+    if out.is_empty() {
+        None
+    } else {
+        Some(out)
+    }
+}
+
+async fn azure_translate_one(env: &Env, from: &str, to: &str, text: &str) -> Option<String> {
+    let text = strip_tags(text)
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    if text.is_empty() {
+        return None;
+    }
+    let database = db(env).ok()?;
+    let from_key = normalize_translate_lang(from);
+    let to_key = normalize_translate_lang(to);
+    let id = cache_key(&from_key, &to_key, &text);
+    if let Ok(Some(row)) = database
+        .prepare("SELECT translated_text FROM translation_cache WHERE id = ?")
+        .bind(&[JsValue::from_str(&id)])
+        .ok()?
+        .first::<CacheRow>(None)
+        .await
+    {
+        return Some(row.translated_text);
+    }
+    let (key, region) = azure_credentials(env).await?;
+    let url = format!("{AZURE_TRANSLATE_URL}&from={from_key}&to={to_key}");
+    let headers = Headers::new();
+    headers.set("Ocp-Apim-Subscription-Key", &key).ok()?;
+    headers.set("Ocp-Apim-Subscription-Region", &region).ok()?;
+    headers.set("Content-Type", "application/json").ok()?;
+    headers.set("User-Agent", WIKTIONARY_USER_AGENT).ok()?;
+    let body = json!([{ "Text": text }]);
+    let request = Request::new_with_init(
+        &url,
+        RequestInit::new()
+            .with_method(Method::Post)
+            .with_headers(headers)
+            .with_body(Some(JsValue::from_str(
+                &serde_json::to_string(&body).ok()?,
+            ))),
+    )
+    .ok()?;
+    let mut resp = Fetch::Request(request).send().await.ok()?;
+    if resp.status_code() < 200 || resp.status_code() >= 300 {
+        return None;
+    }
+    let azure_json: Value = resp.json().await.ok()?;
+    let translated = azure_json
+        .pointer("/0/translations/0/text")
+        .and_then(|v| v.as_str())?
+        .to_string();
+    let now = now_secs();
+    let _ = database
+        .prepare(
+            "INSERT OR REPLACE INTO translation_cache
+             (id, source_lang, target_lang, source_text, translated_text, created_at)
+             VALUES (?, ?, ?, ?, ?, ?)",
+        )
+        .bind(&[
+            JsValue::from_str(&id),
+            JsValue::from_str(&from_key),
+            JsValue::from_str(&to_key),
+            JsValue::from_str(&text),
+            JsValue::from_str(&translated),
+            JsValue::from_f64(now as f64),
+        ])
+        .ok()?
+        .run()
+        .await;
+    Some(translated)
+}
+
+fn push_proposal(
+    proposals: &mut Vec<Value>,
+    kind: &str,
+    current: Value,
+    proposed: Value,
+    confidence: &str,
+    source: &str,
+    reason: &str,
+) {
+    proposals.push(json!({
+        "id": new_id("prop"),
+        "kind": kind,
+        "current": current,
+        "proposed": proposed,
+        "confidence": confidence,
+        "source": source,
+        "reason": reason,
+    }));
+}
+
+async fn audit_word(env: &Env, id: &str) -> Result<Response> {
+    let database = db(env)?;
+    let row = database
+        .prepare(&format!("{WORD_SELECT} WHERE id = ?"))
+        .bind(&[JsValue::from_str(id)])?
+        .first::<WordRow>(None)
+        .await?;
+    let Some(row) = row else {
+        return json_err(404, "word not found");
+    };
+    let word = word_out(&row);
+    if word.fixed {
+        return crate::json_response(
+            200,
+            &json!({
+                "word_id": word.id,
+                "fixed": true,
+                "proposals": [],
+            }),
+        );
+    }
+
+    let links = load_links(&database, id).await.unwrap_or_default();
+    let has_en_link = links.iter().any(|l| l.language == "en");
+    let has_ja_link = links.iter().any(|l| l.language == "ja");
+    let mut proposals: Vec<Value> = Vec::new();
+    let clean_lemma = word.lemma.replace('/', "").trim().to_string();
+    let encoded = urlencoding_encode(&clean_lemma);
+
+    // DWDS: lemma + POS + frequency (German only).
+    if word.language == "de" && !clean_lemma.is_empty() {
+        if let Some(snippet) = fetch_json_get(&format!(
+            "https://www.dwds.de/api/wb/snippet/?q={encoded}"
+        ))
+        .await
+        {
+            if let Some(arr) = snippet.as_array() {
+                if let Some(best) = arr.iter().find(|item| {
+                    item.get("lemma")
+                        .and_then(|v| v.as_str())
+                        .map(|s| !s.is_empty())
+                        .unwrap_or(false)
+                }) {
+                    if let Some(dwds_lemma) = best.get("lemma").and_then(|v| v.as_str()) {
+                        if normalize_lemma_search(dwds_lemma) != normalize_lemma_search(&word.lemma)
+                            && dwds_lemma != word.lemma
+                        {
+                            push_proposal(
+                                &mut proposals,
+                                "lemma",
+                                json!(word.lemma),
+                                json!(dwds_lemma),
+                                "high",
+                                "dwds",
+                                "DWDS canonical lemma differs from stored lemma",
+                            );
+                        }
+                    }
+                    if let Some(wortart) = best.get("wortart").and_then(|v| v.as_str()) {
+                        if let Some(mapped) = map_dwds_pos(wortart) {
+                            if mapped != word.pos {
+                                push_proposal(
+                                    &mut proposals,
+                                    "pos",
+                                    json!(word.pos),
+                                    json!(mapped),
+                                    "medium",
+                                    "dwds",
+                                    &format!("DWDS wortart is {wortart}"),
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if let Some(freq) = fetch_json_get(&format!(
+            "https://www.dwds.de/api/frequency/?q={encoded}"
+        ))
+        .await
+        {
+            let dwds_freq = freq.get("frequency").and_then(|v| v.as_i64());
+            let hits = freq.get("hits").and_then(|v| v.as_i64());
+            if let Some(class) = dwds_freq {
+                let current_meta = metadata_string(&word.metadata, "dwds_frequency");
+                let current_str = current_meta.unwrap_or_default();
+                if current_str != class.to_string() {
+                    let reason = match hits {
+                        Some(h) => format!(
+                            "DWDS frequency class {class} (hits≈{h}). Editable; corpus rank stays separate."
+                        ),
+                        None => format!(
+                            "DWDS frequency class {class}. Editable; corpus rank stays separate."
+                        ),
+                    };
+                    push_proposal(
+                        &mut proposals,
+                        "metadata.dwds_frequency",
+                        json!(metadata_string(&word.metadata, "dwds_frequency")),
+                        json!(class.to_string()),
+                        "high",
+                        "dwds",
+                        &reason,
+                    );
+                }
+            }
+        }
+
+        if word.pos == "noun" {
+            let (gender, plural) = fetch_de_wiktionary_grammar(&clean_lemma).await;
+            if let Some(g) = gender {
+                let current = metadata_string(&word.metadata, "gender")
+                    .and_then(|s| normalize_gender_token(&s).map(|x| x.to_string()))
+                    .unwrap_or_default();
+                if current != g {
+                    push_proposal(
+                        &mut proposals,
+                        "metadata.gender",
+                        json!(metadata_string(&word.metadata, "gender")),
+                        json!(g),
+                        "high",
+                        "de.wiktionary",
+                        "Gender from German Wiktionary inflection table",
+                    );
+                }
+            }
+            if let Some(p) = plural {
+                let current = metadata_string(&word.metadata, "plural").unwrap_or_default();
+                if current != p {
+                    push_proposal(
+                        &mut proposals,
+                        "metadata.plural",
+                        json!(metadata_string(&word.metadata, "plural")),
+                        json!(p),
+                        "medium",
+                        "de.wiktionary",
+                        "Nominative plural from German Wiktionary",
+                    );
+                }
+            }
+        }
+    }
+
+    // ZH gloss via Azure Dictionary Lookup, then Translator fallback.
+    let azure_from = match word.language.as_str() {
+        "de" => "de",
+        "en" => "en",
+        "ja" => "ja",
+        _ => "de",
+    };
+    let mut zh_proposed: Option<Vec<String>> = None;
+    let mut zh_source = "azure_translator";
+    if let Some(lookups) = azure_dictionary_lookup(env, azure_from, "zh-Hans", &clean_lemma).await {
+        let glosses: Vec<String> = lookups
+            .into_iter()
+            .take(3)
+            .map(|(t, _)| t)
+            .collect();
+        if !glosses.is_empty() {
+            zh_proposed = Some(glosses);
+            zh_source = "azure_dictionary";
+        }
+    }
+    if zh_proposed.is_none() {
+        if let Some(translated) = azure_translate_one(env, azure_from, "zh-Hans", &clean_lemma).await
+        {
+            zh_proposed = Some(vec![translated]);
+            zh_source = "azure_translator";
+        }
+    }
+    if let Some(proposed) = zh_proposed {
+        if !zh_lists_equivalent(&word.explanations_zh, &proposed) {
+            push_proposal(
+                &mut proposals,
+                "explanations_zh",
+                json!(word.explanations_zh),
+                json!(proposed),
+                if zh_source == "azure_dictionary" {
+                    "medium"
+                } else {
+                    "low"
+                },
+                zh_source,
+                "Azure Chinese gloss differs from stored explanations_zh",
+            );
+        }
+    }
+
+    // English link candidates from Wiktionary (when missing).
+    if !has_en_link && (word.language == "de" || word.language == "ja") {
+        let search_url = format!(
+            "https://en.wiktionary.org/w/api.php?action=query&list=search&srsearch={encoded}&srlimit=6&format=json"
+        );
+        if let Some(body) = fetch_json_get(&search_url).await {
+            if let Some(arr) = body.pointer("/query/search").and_then(|v| v.as_array()) {
+                for item in arr {
+                    if let Some(title) = item.get("title").and_then(|t| t.as_str()) {
+                        if title.contains(':') {
+                            continue;
+                        }
+                        if normalize_lemma_search(title) == normalize_lemma_search(&word.lemma) {
+                            continue;
+                        }
+                        push_proposal(
+                            &mut proposals,
+                            "link.en",
+                            Value::Null,
+                            json!({
+                                "language": "en",
+                                "lemma": title,
+                                "pos": word.pos,
+                            }),
+                            "medium",
+                            "wiktionary_search",
+                            "Candidate English translation link",
+                        );
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    // Japanese related word via Azure Dictionary Lookup.
+    if !has_ja_link && word.language != "ja" {
+        let ja_from = if word.language == "en" { "en" } else { "de" };
+        let lookup_text = if word.language == "en" {
+            clean_lemma.clone()
+        } else if let Some(en) = links.iter().find(|l| l.language == "en") {
+            en.lemma.clone()
+        } else {
+            clean_lemma.clone()
+        };
+        let lookup_from = if word.language != "en" && links.iter().any(|l| l.language == "en") {
+            "en"
+        } else {
+            ja_from
+        };
+        if let Some(lookups) = azure_dictionary_lookup(env, lookup_from, "ja", &lookup_text).await {
+            if let Some((ja_lemma, confidence)) = lookups.into_iter().next() {
+                let mut zh_for_ja: Vec<String> = word.explanations_zh.clone();
+                if zh_for_ja.is_empty() {
+                    if let Some(t) = azure_translate_one(env, "ja", "zh-Hans", &ja_lemma).await {
+                        zh_for_ja = vec![t];
+                    }
+                }
+                push_proposal(
+                    &mut proposals,
+                    "link.ja",
+                    Value::Null,
+                    json!({
+                        "language": "ja",
+                        "lemma": ja_lemma,
+                        "pos": word.pos,
+                        "explanations_zh": zh_for_ja,
+                    }),
+                    if confidence >= 0.5 { "medium" } else { "low" },
+                    "azure_dictionary",
+                    "Related Japanese lemma from Azure dictionary lookup",
+                );
+            }
+        }
+    }
+
+    crate::json_response(
+        200,
+        &json!({
+            "word_id": word.id,
+            "fixed": false,
+            "proposals": proposals,
         }),
     )
 }
