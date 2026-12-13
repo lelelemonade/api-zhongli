@@ -23,7 +23,8 @@ Response contract for the frontend:
 | `POST` | `/auth/verify` → verify assertion, return session token |
 | `GET` | `/auth/session` → check Bearer session |
 | `GET` | `/auth/register` → one-time helper page that prints `WEBAUTHN_CREDENTIAL_JSON` |
-| `GET` | `/languages/stats`, `/languages/words`, `/languages/words/:id`, `/languages/wiktionary` → public vocabulary read |
+| `GET` | `/languages/stats`, `/languages/words`, `/languages/words/:id`, `/languages/wiktionary` → public vocabulary read (words sorted by `frequency_rank`, most common first) |
+| `POST` | `/languages/frequency` → admin batch update of `frequency_rank` (see `cloudflare/scripts/backfill-frequency.mjs`) |
 | `POST` / `PATCH` / `DELETE` | `/languages/*` mutating routes → admin Bearer session (import, links, learned, create) |
 
 Credentials come from the [R2 Temporary Credentials API](https://developers.cloudflare.com/api/resources/r2/subresources/temporary_credentials/methods/create/), scoped to `R2_PREFIX` (default `stickers/`). Public callers only get read; write requires a passkey-backed session.
