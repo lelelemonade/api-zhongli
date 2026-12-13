@@ -4,12 +4,18 @@
  *
  * Prerequisites:
  *   - migration 0002 applied: npx wrangler d1 migrations apply zhongli-languages --remote
+ *
+ * API mode (Worker):
  *   - worker deployed with POST /languages/frequency
  *   - ADMIN session bearer in FREQUENCY_TOKEN (or pass --token)
  *
  * Usage:
  *   FREQUENCY_TOKEN=… node cloudflare/scripts/backfill-frequency.mjs [--lang de] [--api https://api.zhongli.dev]
  *   FREQUENCY_TOKEN=… node cloudflare/scripts/backfill-frequency.mjs --lang en --batch 20
+ *
+ * SQL mode (direct D1 — no Worker CPU limits):
+ *   node cloudflare/scripts/backfill-frequency.mjs --lang en --sql cloudflare/scripts/.cache/en-frequency.sql
+ *   cd cloudflare && npx wrangler d1 execute zhongli-languages --remote --file=scripts/.cache/en-frequency.sql
  */
 import { readFileSync, existsSync, writeFileSync, mkdirSync } from 'node:fs';
 import { join, dirname } from 'node:path';
@@ -28,12 +34,15 @@ function flag(name, fallback) {
 const API = flag('api', process.env.LANGUAGES_API || 'https://api.zhongli.dev');
 const LANG = flag('lang', 'de');
 const TOKEN = flag('token', process.env.FREQUENCY_TOKEN || '');
-// Keep batches small: sequential D1 updates burn Worker CPU; even with D1.batch, stay conservative.
+const SQL_OUT = flag('sql', '');
+// Keep API batches small: sequential D1 updates burn Worker CPU.
 const BATCH = Number(flag('batch', '25'));
 const RETRIES = Number(flag('retries', '5'));
+// CASE WHEN arms per UPDATE statement for --sql (keeps statements under D1 size limits).
+const SQL_CHUNK = Number(flag('sql-chunk', '80'));
 
-if (!TOKEN) {
-  console.error('Missing admin token. Set FREQUENCY_TOKEN or pass --token');
+if (!SQL_OUT && !TOKEN) {
+  console.error('Missing admin token. Set FREQUENCY_TOKEN or pass --token (or use --sql …)');
   process.exit(1);
 }
 
@@ -49,6 +58,10 @@ function normalizeLemmaSearch(lemma) {
     .replace(/\//g, '')
     .split(/\s+/)
     .join(' ');
+}
+
+function sqlQuote(value) {
+  return `'${String(value).replace(/'/g, "''")}'`;
 }
 
 function sleep(ms) {
@@ -122,6 +135,35 @@ async function postRanks(language, ranksObj) {
   throw lastErr;
 }
 
+function writeSqlFile(path, language, entries) {
+  const now = Math.floor(Date.now() / 1000);
+  const lines = [
+    `-- frequency_rank backfill for language=${language}`,
+    `-- generated ${new Date().toISOString()}; ${entries.length} lemmas`,
+    `-- apply: cd cloudflare && npx wrangler d1 execute zhongli-languages --remote --file=scripts/.cache/${LANG}-frequency.sql`,
+    'BEGIN TRANSACTION;',
+  ];
+
+  for (let i = 0; i < entries.length; i += SQL_CHUNK) {
+    const chunk = entries.slice(i, i + SQL_CHUNK);
+    const cases = chunk
+      .map(([lemma, rank]) => `  WHEN ${sqlQuote(lemma)} THEN ${rank}`)
+      .join('\n');
+    const inList = chunk.map(([lemma]) => sqlQuote(lemma)).join(', ');
+    lines.push('');
+    lines.push(
+      `UPDATE words SET frequency_rank = CASE lemma_search\n${cases}\n  ELSE frequency_rank END,`,
+    );
+    lines.push(`  updated_at = ${now}`);
+    lines.push(`WHERE language = ${sqlQuote(language)} AND lemma_search IN (${inList});`);
+  }
+
+  lines.push('COMMIT;');
+  lines.push('');
+  mkdirSync(dirname(path), { recursive: true });
+  writeFileSync(path, lines.join('\n'));
+}
+
 const freq = await loadFreqList(LANG);
 const words = await fetchAllWords(LANG);
 console.log(`Loaded ${words.length} ${LANG} words; frequency list size ${freq.size}`);
@@ -158,6 +200,16 @@ console.log(
 );
 
 const entries = [...updates.entries()];
+
+if (SQL_OUT) {
+  writeSqlFile(SQL_OUT, LANG, entries);
+  console.log(`Wrote ${entries.length} updates → ${SQL_OUT}`);
+  console.log(
+    `Apply with:\n  cd cloudflare && npx wrangler d1 execute zhongli-languages --remote --file=${SQL_OUT}`,
+  );
+  process.exit(0);
+}
+
 let updated = 0;
 for (let i = 0; i < entries.length; i += BATCH) {
   const chunk = Object.fromEntries(entries.slice(i, i + BATCH));
