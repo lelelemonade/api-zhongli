@@ -122,7 +122,7 @@ pub struct TranslateBody {
     pub to: Option<String>,
 }
 
-fn db(env: &Env) -> Result<D1Database> {
+pub(crate) fn db(env: &Env) -> Result<D1Database> {
     env.d1(BINDING)
 }
 
@@ -250,6 +250,13 @@ pub async fn handle(req: Request, env: Env, path: &str, method: Method) -> Resul
             return json_err(code, err);
         }
         return translate_texts(req, &env).await;
+    }
+
+    if path == "/languages/explain" && method == Method::Post {
+        if let Err((code, err)) = require_admin(&env, &req) {
+            return json_err(code, err);
+        }
+        return crate::explain::explain_word(req, &env).await;
     }
 
     if let Some(rest) = path.strip_prefix("/languages/words/") {
@@ -1804,6 +1811,15 @@ async fn azure_dictionary_lookup(
     } else {
         Some(out)
     }
+}
+
+pub(crate) async fn azure_translate_one_public(
+    env: &Env,
+    from: &str,
+    to: &str,
+    text: &str,
+) -> Option<String> {
+    azure_translate_one(env, from, to, text).await
 }
 
 async fn azure_translate_one(env: &Env, from: &str, to: &str, text: &str) -> Option<String> {
