@@ -1,0 +1,39 @@
+---
+description: Feature delivery workflow — clarify, worktree, gated PR, gated cleanup
+alwaysApply: true
+---
+
+# Feature workflow
+
+Ordered gates for every feature, fix, or refactor that changes the repo. Skip only for pure Q&A with no edits.
+
+## 1. Clarify before coding
+
+If anything about scope, UX, data model, API shape, or acceptance is unclear, **stop and ask first**. Prefer the host `AskQuestion` picker when it is available; otherwise ask short lettered options in chat and wait. Do not open a worktree or edit files until the ambiguous points are resolved (or the user explicitly says to proceed with stated assumptions).
+
+## 2. Isolated worktree
+
+Once clear:
+
+1. From the main checkout: `git worktree add <sibling-path> -b <type>/<short-slug>` (sibling of the main repo).
+2. Call `move_agent_to_root` for that path (include other workspace roots if this is a multi-root chat).
+3. Implement, run applicable checks, and commit in the worktree. Leave `main` untouched.
+
+## 3. Gate: Create PR (user click)
+
+When the work is done (checks green, commits clean), **do not** push or open a PR yet. Present a confirmation:
+
+- Prefer `AskQuestion` with a primary option like **Create PR**.
+- If `AskQuestion` is unavailable, end the turn with a clear prompt, e.g. reply `create pr` / click-style choice text, and wait.
+
+Only after the user confirms: push the branch and create the PR (`gh pr create`). Return the PR URL. Do not merge.
+
+## 4. Gate: Remove worktrees (after merge)
+
+After the user says the related feature PR(s) are merged (or asks to clean up):
+
+- Prefer `AskQuestion`: **Yes, remove worktrees** / **Keep them**.
+- If unavailable, ask the same in chat and wait.
+
+On yes: remove the worktrees and local branches for those merged features (`git worktree remove`, `git branch -d`), then `move_agent_to_root` back to the main checkout. Do not delete the main working tree.
+
