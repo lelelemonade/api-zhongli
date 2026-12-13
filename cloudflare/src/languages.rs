@@ -967,6 +967,25 @@ async fn import_csv(mut req: Request, env: &Env) -> Result<Response> {
     )
 }
 
+/// Wikimedia requires a descriptive User-Agent with contact info; bare Worker
+/// fetches are rejected with HTTP 403.
+/// https://foundation.wikimedia.org/wiki/Policy:Wikimedia_Foundation_User-Agent_Policy
+const WIKTIONARY_USER_AGENT: &str =
+    "api-zhongli/1.0 (https://zhongli.dev; germanysoftwareengineer@gmail.com)";
+
+async fn fetch_wiktionary(url: &str) -> Result<Response> {
+    let headers = Headers::new();
+    headers.set("User-Agent", WIKTIONARY_USER_AGENT)?;
+    headers.set("Accept", "application/json")?;
+    let request = Request::new_with_init(
+        url,
+        RequestInit::new()
+            .with_method(Method::Get)
+            .with_headers(headers),
+    )?;
+    Fetch::Request(request).send().await
+}
+
 async fn wiktionary_proxy(req: &Request, env: &Env) -> Result<Response> {
     let url = req.url()?;
     let lemma = url
@@ -1006,7 +1025,7 @@ async fn wiktionary_proxy(req: &Request, env: &Env) -> Result<Response> {
     let mut examples: Vec<String> = Vec::new();
     let mut audio: Vec<String> = Vec::new();
 
-    if let Ok(mut resp) = Fetch::Url(def_url.parse()?).send().await {
+    if let Ok(mut resp) = fetch_wiktionary(&def_url).await {
         if resp.status_code() >= 200 && resp.status_code() < 300 {
             if let Ok(body) = resp.json::<Value>().await {
                 definitions = body.clone();
@@ -1018,7 +1037,7 @@ async fn wiktionary_proxy(req: &Request, env: &Env) -> Result<Response> {
     // Also try English Wiktionary for glosses of foreign lemmas.
     let mut en_definitions = Value::Null;
     if wiki_lang != "en" {
-        if let Ok(mut resp) = Fetch::Url(en_def_url.parse()?).send().await {
+        if let Ok(mut resp) = fetch_wiktionary(&en_def_url).await {
             if resp.status_code() >= 200 && resp.status_code() < 300 {
                 if let Ok(body) = resp.json::<Value>().await {
                     en_definitions = body.clone();
@@ -1034,9 +1053,9 @@ async fn wiktionary_proxy(req: &Request, env: &Env) -> Result<Response> {
         if is_admin {
             // MediaWiki search on English Wiktionary for candidate EN lemmas.
             let search_url = format!(
-                "https://en.wiktionary.org/w/api.php?action=query&list=search&srsearch={encoded}&srlimit=8&format=json&origin=*"
+                "https://en.wiktionary.org/w/api.php?action=query&list=search&srsearch={encoded}&srlimit=8&format=json"
             );
-            if let Ok(mut resp) = Fetch::Url(search_url.parse()?).send().await {
+            if let Ok(mut resp) = fetch_wiktionary(&search_url).await {
                 if let Ok(body) = resp.json::<Value>().await {
                     if let Some(arr) = body.pointer("/query/search").and_then(|v| v.as_array()) {
                         for item in arr {
