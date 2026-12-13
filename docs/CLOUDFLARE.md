@@ -23,6 +23,7 @@ Response contract for the frontend:
 | `POST` | `/auth/verify` → verify assertion, return session token |
 | `GET` | `/auth/session` → check Bearer session |
 | `GET` | `/auth/register` → one-time helper page that prints `WEBAUTHN_CREDENTIAL_JSON` |
+| `GET` | `/usage` → admin free-tier usage snapshot (Azure Translator chars + Cloudflare GraphQL meters) |
 | `GET` | `/languages/stats`, `/languages/words`, `/languages/words/:id`, `/languages/wiktionary` → public vocabulary read (words sorted by `frequency_rank`, most common first) |
 | `POST` | `/languages/translate` → Azure Translator F0 proxy (admin; D1-cached; EN/DE → `zh-Hans` by default) |
 | `POST` | `/languages/explain` → Workers AI + Azure hybrid Chinese→DE/EN/JA vocabulary coach (admin) |

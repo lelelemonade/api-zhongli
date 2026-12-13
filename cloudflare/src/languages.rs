@@ -1580,6 +1580,9 @@ async fn translate_texts(mut req: Request, env: &Env) -> Result<Response> {
             return json_err(502, msg);
         }
 
+        let billed_chars: u64 = miss_texts.iter().map(|t| t.chars().count() as u64).sum();
+        crate::usage::record_azure_chars(env, billed_chars).await;
+
         let azure_json: Value = match resp.json().await {
             Ok(v) => v,
             Err(_) => return json_err(502, "invalid translation response"),
@@ -1788,6 +1791,7 @@ async fn azure_dictionary_lookup(
     if resp.status_code() < 200 || resp.status_code() >= 300 {
         return None;
     }
+    crate::usage::record_azure_chars(env, text.chars().count() as u64).await;
     let azure_json: Value = resp.json().await.ok()?;
     let translations = azure_json
         .pointer("/0/translations")
@@ -1865,6 +1869,7 @@ async fn azure_translate_one(env: &Env, from: &str, to: &str, text: &str) -> Opt
     if resp.status_code() < 200 || resp.status_code() >= 300 {
         return None;
     }
+    crate::usage::record_azure_chars(env, text.chars().count() as u64).await;
     let azure_json: Value = resp.json().await.ok()?;
     let translated = azure_json
         .pointer("/0/translations/0/text")

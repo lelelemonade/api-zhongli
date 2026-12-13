@@ -2,11 +2,13 @@ mod auth;
 mod credentials;
 mod explain;
 mod languages;
+mod usage;
 
 use api_zhongli_shared::{
     is_auth_assertion_options_path, is_auth_register_path, is_auth_session_path,
-    is_auth_verify_path, is_credentials_path, is_languages_path, is_write_credentials_path,
-    ErrorResponse, CORS_ALLOW_HEADERS, CORS_ALLOW_METHODS, CORS_ALLOW_ORIGIN,
+    is_auth_verify_path, is_credentials_path, is_languages_path, is_usage_path,
+    is_write_credentials_path, ErrorResponse, CORS_ALLOW_HEADERS, CORS_ALLOW_METHODS,
+    CORS_ALLOW_ORIGIN,
 };
 use worker::*;
 
@@ -27,13 +29,22 @@ async fn fetch(mut req: Request, env: Env, _ctx: Context) -> Result<Response> {
             || is_auth_verify_path(&path)
             || is_auth_session_path(&path)
             || is_auth_register_path(&path)
-            || is_languages_path(&path))
+            || is_languages_path(&path)
+            || is_usage_path(&path))
     {
         return cors_preflight();
     }
 
     if is_languages_path(&path) {
         return languages::handle(req, env, &path, method).await;
+    }
+
+    if is_usage_path(&path) && method == Method::Get {
+        let authorization = req.headers().get("Authorization").ok().flatten();
+        if let Err(err) = auth::validate_session_token(&env, authorization.as_deref()) {
+            return json_response(401, &ErrorResponse { error: err });
+        }
+        return usage::handle_get(&env).await;
     }
 
     if is_auth_register_path(&path) && method == Method::Get {
