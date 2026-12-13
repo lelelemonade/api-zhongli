@@ -24,6 +24,7 @@ Response contract for the frontend:
 | `GET` | `/auth/session` → check Bearer session |
 | `GET` | `/auth/register` → one-time helper page that prints `WEBAUTHN_CREDENTIAL_JSON` |
 | `GET` | `/languages/stats`, `/languages/words`, `/languages/words/:id`, `/languages/wiktionary` → public vocabulary read (words sorted by `frequency_rank`, most common first) |
+| `POST` | `/languages/translate` → Azure Translator F0 proxy (public; D1-cached; EN/DE → `zh-Hans` by default) |
 | `POST` | `/languages/frequency` → admin batch update of `frequency_rank` (see `cloudflare/scripts/backfill-frequency.mjs`) |
 | `POST` / `PATCH` / `DELETE` | `/languages/*` mutating routes → admin Bearer session (import, links, learned, create) |
 
@@ -224,8 +225,19 @@ In `lelelemonade.github.io`:
 | `CREDENTIALS_TTL_SECONDS` | — | `wrangler.toml` `[vars]` | TTL (default `3600`) |
 | `WEBAUTHN_RP_ID` | — | `wrangler.toml` `[vars]` | Default `zhongli.dev` |
 | `WEBAUTHN_ORIGINS` | — | `wrangler.toml` `[vars]` | Allowed assertion origins |
+| `AZURE_TRANSLATOR_KEY` | optional | yes (`wrangler secret put`) | Azure Translator F0 key |
+| `AZURE_TRANSLATOR_REGION` | optional | yes (or `[vars]`) | Usually `global` |
 
 Never commit `.dev.vars` or real tokens.
+
+**Azure Translator setup:** create F0 via CLI if the portal create blade fails (`az cognitiveservices account create … --kind TextTranslation --sku F0 --location global`), then:
+
+```bash
+cd cloudflare
+npx wrangler secret put AZURE_TRANSLATOR_KEY
+npx wrangler secret put AZURE_TRANSLATOR_REGION   # value: global
+npx wrangler d1 migrations apply zhongli-languages --remote
+```
 
 ---
 
