@@ -13,7 +13,7 @@ const AI_BINDING: &str = "AI";
 const EXPLAIN_MODEL: &str = "@cf/zai-org/glm-4.7-flash";
 const EXPLAIN_MAX_CHARS: usize = 500;
 /// Coach replies are small JSON; keep the cap tight to bound latency.
-const EXPLAIN_MAX_TOKENS: u32 = 896;
+const EXPLAIN_MAX_TOKENS: u32 = 640;
 
 #[derive(Debug, Deserialize)]
 pub struct ExplainBody {
@@ -57,6 +57,19 @@ pub struct ExplainResponse {
     pub alternatives: ExplainAlternatives,
     pub proposals: Vec<ExplainProposal>,
     pub model: String,
+    /// `llm` when Workers AI JSON parsed; `azure_fallback` only if the model failed.
+    pub source: String,
+    pub timings: ExplainTimings,
+}
+
+#[derive(Debug, Serialize, Default)]
+pub struct ExplainTimings {
+    pub llm_ms: u64,
+    pub azure_ms: u64,
+}
+
+fn now_ms() -> u64 {
+    js_sys::Date::now() as u64
 }
 
 #[derive(Debug, Serialize, Default)]
@@ -125,20 +138,6 @@ pub async fn explain_word(mut req: Request, env: &Env) -> Result<Response> {
         );
     }
 
-    // Azure literal candidates (zh → de/en/ja) run first; LLM refines POS / glosses.
-    let (azure_de, azure_en, azure_ja) = futures_join3(
-        languages::azure_translate_one_public(env, "zh-Hans", "de", message),
-        languages::azure_translate_one_public(env, "zh-Hans", "en", message),
-        languages::azure_translate_one_public(env, "zh-Hans", "ja", message),
-    )
-    .await;
-
-    let azure_literals = AzureLiterals {
-        de: azure_de.clone(),
-        en: azure_en.clone(),
-        ja: azure_ja.clone(),
-    };
-
     let ai = match env.ai(AI_BINDING) {
         Ok(ai) => ai,
         Err(_) => {
@@ -173,17 +172,9 @@ Rules:
 - alternatives: extra en/ja/de synonyms (2-3 per language) with note_zh nuance; may overlap proposals.
 - Use dictionary lemmas (German nouns without article unless essential).
 - pos must be one of: verb, noun, adjective, adverb, other.
-- Prefer Azure literal hints when they look correct; refine spelling/POS when needed.
 "#;
 
-    let user = format!(
-        "学习者输入（中文）: {message}\n\
-         Azure 直译候选: de={:?}, en={:?}, ja={:?}\n\
-         请按 JSON schema 输出。",
-        azure_de.as_deref().unwrap_or(""),
-        azure_en.as_deref().unwrap_or(""),
-        azure_ja.as_deref().unwrap_or(""),
-    );
+    let user = format!("学习者输入（中文）: {message}\n请按 JSON schema 输出。");
 
     let input = json!({
         "messages": [
@@ -192,12 +183,11 @@ Rules:
         ],
         "max_tokens": EXPLAIN_MAX_TOKENS,
         "temperature": 0.2,
-        // Prefer structured JSON; strip_reasoning_noise still handles accidental <think>.
         "response_format": { "type": "json_object" },
-        // GLM flash supports thinking; disable it for this tiny structured task.
         "chat_template_kwargs": { "enable_thinking": false },
     });
 
+    let llm_started = now_ms();
     let raw: Value = match ai.run(EXPLAIN_MODEL, &input).await {
         Ok(v) => v,
         Err(err) => {
@@ -205,12 +195,39 @@ Rules:
             return json_err(502, "Workers AI request failed");
         }
     };
+    let llm_ms = now_ms().saturating_sub(llm_started);
 
-    let text = extract_ai_text(&raw).unwrap_or_default();
-    let parsed = parse_llm_json(&text).unwrap_or_else(|| {
-        // Fallback: seed proposals from Azure literals alone.
+    let text_raw = extract_ai_text_raw(&raw).unwrap_or_default();
+    let had_think = text_raw.contains("<think>");
+    let text = strip_reasoning_noise(&text_raw);
+    let parsed_llm = parse_llm_json(&text);
+    let parse_ok = parsed_llm.is_some();
+
+    let mut azure_ms = 0;
+    let mut azure_literals = AzureLiterals::default();
+    let mut source = "llm";
+
+    let parsed = if let Some(payload) = parsed_llm {
+        payload
+    } else {
+        source = "azure_fallback";
+        let azure_started = now_ms();
+        let (azure_de, azure_en, azure_ja) = futures_join3(
+            languages::azure_translate_one_public(env, "zh-Hans", "de", message),
+            languages::azure_translate_one_public(env, "zh-Hans", "en", message),
+            languages::azure_translate_one_public(env, "zh-Hans", "ja", message),
+        )
+        .await;
+        azure_ms = now_ms().saturating_sub(azure_started);
+        azure_literals = AzureLiterals {
+            de: azure_de.clone(),
+            en: azure_en.clone(),
+            ja: azure_ja.clone(),
+        };
         LlmPayload {
-            explanation_zh: Some(format!("「{message}」的多语对照（模型未返回完整 JSON，已用直译候选）。")),
+            explanation_zh: Some(format!(
+                "「{message}」的多语对照（模型未返回完整 JSON，已用直译候选）。"
+            )),
             lexicon_zh: None,
             alternatives: None,
             proposals: Some(fallback_proposals(
@@ -220,7 +237,7 @@ Rules:
                 azure_ja.as_deref(),
             )),
         }
-    });
+    };
 
     let explanation_zh = parsed
         .explanation_zh
@@ -236,15 +253,11 @@ Rules:
     let alternatives = map_alternatives(parsed.alternatives);
     let mut proposals = map_proposals(parsed.proposals.unwrap_or_default());
 
-    // If LLM omitted proposals, fill from Azure.
-    if proposals.is_empty() {
-        proposals = map_proposals(fallback_proposals(
-            message,
-            azure_de.as_deref(),
-            azure_en.as_deref(),
-            azure_ja.as_deref(),
-        ));
-    }
+    console_log!(
+        "explain source={source} llm_ms={llm_ms} azure_ms={azure_ms} parse_ok={parse_ok} text_len={} had_think={had_think} proposals={}",
+        text.len(),
+        proposals.len()
+    );
 
     enrich_existence(env, &mut proposals).await;
 
@@ -257,6 +270,8 @@ Rules:
             alternatives,
             proposals,
             model: EXPLAIN_MODEL.to_string(),
+            source: source.to_string(),
+            timings: ExplainTimings { llm_ms, azure_ms },
         },
     )
 }
@@ -275,28 +290,27 @@ async fn futures_join3<A, B, C>(
     (a, b, c)
 }
 
-fn extract_ai_text(raw: &Value) -> Option<String> {
+fn extract_ai_text_raw(raw: &Value) -> Option<String> {
     if let Some(s) = raw.get("response").and_then(|v| v.as_str()) {
-        return Some(strip_reasoning_noise(s));
+        return Some(s.to_string());
     }
     if let Some(s) = raw.as_str() {
-        return Some(strip_reasoning_noise(s));
+        return Some(s.to_string());
     }
     if let Some(s) = raw.pointer("/result/response").and_then(|v| v.as_str()) {
-        return Some(strip_reasoning_noise(s));
+        return Some(s.to_string());
     }
-    // OpenAI-compatible chat.completion shape used by newer Workers AI models.
     if let Some(s) = raw
         .pointer("/choices/0/message/content")
         .and_then(|v| v.as_str())
     {
-        return Some(strip_reasoning_noise(s));
+        return Some(s.to_string());
     }
     if let Some(s) = raw
         .pointer("/result/choices/0/message/content")
         .and_then(|v| v.as_str())
     {
-        return Some(strip_reasoning_noise(s));
+        return Some(s.to_string());
     }
     None
 }
