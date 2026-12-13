@@ -19,6 +19,7 @@ pub struct WordRow {
     pub learned: i64,
     pub explanations_zh: String,
     pub metadata: String,
+    pub frequency_rank: Option<i64>,
     pub created_at: i64,
     pub updated_at: i64,
 }
@@ -32,6 +33,8 @@ pub struct WordOut {
     pub learned: bool,
     pub explanations_zh: Vec<String>,
     pub metadata: Value,
+    /// 1 = most common in corpus; null when unknown.
+    pub frequency_rank: Option<i64>,
     pub created_at: i64,
     pub updated_at: i64,
 }
@@ -72,6 +75,15 @@ pub struct PatchWordBody {
     pub learned: Option<bool>,
     pub explanations_zh: Option<Vec<String>>,
     pub metadata: Option<Value>,
+    pub frequency_rank: Option<i64>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct FrequencyBody {
+    /// Language code (de / en / ja). Required.
+    pub language: String,
+    /// Map of lemma_search → rank (1 = most common).
+    pub ranks: std::collections::HashMap<String, i64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -142,10 +154,13 @@ fn word_out(row: &WordRow) -> WordOut {
         learned: row.learned != 0,
         explanations_zh,
         metadata,
+        frequency_rank: row.frequency_rank,
         created_at: row.created_at,
         updated_at: row.updated_at,
     }
 }
+
+const WORD_SELECT: &str = "SELECT id, language, lemma, lemma_search, pos, learned, explanations_zh, metadata, frequency_rank, created_at, updated_at FROM words";
 
 fn require_admin(env: &Env, req: &Request) -> std::result::Result<(), (u16, String)> {
     let authorization = req.headers().get("Authorization").ok().flatten();
@@ -181,6 +196,13 @@ pub async fn handle(req: Request, env: Env, path: &str, method: Method) -> Resul
             return json_err(code, err);
         }
         return import_csv(req, &env).await;
+    }
+
+    if path == "/languages/frequency" && method == Method::Post {
+        if let Err((code, err)) = require_admin(&env, &req) {
+            return json_err(code, err);
+        }
+        return apply_frequency_ranks(req, &env).await;
     }
 
     if path == "/languages/links" && method == Method::Post {
@@ -300,10 +322,7 @@ async fn list_words(req: &Request, env: &Env) -> Result<Response> {
         .find(|(k, _)| k == "cursor")
         .map(|(_, v)| v.to_string());
 
-    let mut sql = String::from(
-        "SELECT id, language, lemma, lemma_search, pos, learned, explanations_zh, metadata, created_at, updated_at
-         FROM words WHERE 1=1",
-    );
+    let mut sql = format!("{WORD_SELECT} WHERE 1=1");
     let mut binds: Vec<JsValue> = Vec::new();
 
     if let Some(lang) = &lang {
@@ -324,11 +343,43 @@ async fn list_words(req: &Request, env: &Env) -> Result<Response> {
         binds.push(JsValue::from_str(&needle));
         binds.push(JsValue::from_str(&format!("%{}%", q.trim())));
     }
+    // Keyset cursor: "{frequency_rank|}|{lemma_search}|{id}" — most-used first.
     if let Some(cursor) = &cursor {
-        sql.push_str(" AND id > ?");
-        binds.push(JsValue::from_str(cursor));
+        let parts: Vec<&str> = cursor.split('|').collect();
+        if parts.len() == 3 {
+            let rank_raw = parts[0];
+            let lemma_c = parts[1];
+            let id_c = parts[2];
+            if rank_raw.is_empty() {
+                sql.push_str(
+                    " AND frequency_rank IS NULL AND (lemma_search > ? OR (lemma_search = ? AND id > ?))",
+                );
+                binds.push(JsValue::from_str(lemma_c));
+                binds.push(JsValue::from_str(lemma_c));
+                binds.push(JsValue::from_str(id_c));
+            } else if let Ok(rank) = rank_raw.parse::<i64>() {
+                sql.push_str(
+                    " AND (
+                        (frequency_rank IS NOT NULL AND frequency_rank > ?)
+                        OR (frequency_rank IS NOT NULL AND frequency_rank = ? AND (lemma_search > ? OR (lemma_search = ? AND id > ?)))
+                        OR frequency_rank IS NULL
+                      )",
+                );
+                binds.push(JsValue::from_f64(rank as f64));
+                binds.push(JsValue::from_f64(rank as f64));
+                binds.push(JsValue::from_str(lemma_c));
+                binds.push(JsValue::from_str(lemma_c));
+                binds.push(JsValue::from_str(id_c));
+            }
+        } else {
+            // Legacy id-only cursor.
+            sql.push_str(" AND id > ?");
+            binds.push(JsValue::from_str(cursor));
+        }
     }
-    sql.push_str(" ORDER BY lemma_search ASC, id ASC LIMIT ?");
+    sql.push_str(
+        " ORDER BY (frequency_rank IS NULL) ASC, frequency_rank ASC, lemma_search ASC, id ASC LIMIT ?",
+    );
     binds.push(JsValue::from_f64(limit as f64));
 
     let database = db(env)?;
@@ -336,7 +387,13 @@ async fn list_words(req: &Request, env: &Env) -> Result<Response> {
     let rows = stmt.all().await?.results::<WordRow>()?;
     let words: Vec<WordOut> = rows.iter().map(word_out).collect();
     let next_cursor = if words.len() as i64 == limit {
-        words.last().map(|w| w.id.clone())
+        rows.last().map(|r| {
+            let rank = r
+                .frequency_rank
+                .map(|n| n.to_string())
+                .unwrap_or_default();
+            format!("{rank}|{}|{}", r.lemma_search, r.id)
+        })
     } else {
         None
     };
@@ -353,10 +410,7 @@ async fn list_words(req: &Request, env: &Env) -> Result<Response> {
 async fn get_word(env: &Env, id: &str) -> Result<Response> {
     let database = db(env)?;
     let row = database
-        .prepare(
-            "SELECT id, language, lemma, lemma_search, pos, learned, explanations_zh, metadata, created_at, updated_at
-             FROM words WHERE id = ?",
-        )
+        .prepare(&format!("{WORD_SELECT} WHERE id = ?"))
         .bind(&[JsValue::from_str(id)])?
         .first::<WordRow>(None)
         .await?;
@@ -506,10 +560,9 @@ async fn find_word(
     pos: &str,
 ) -> Result<Option<WordRow>> {
     let row = database
-        .prepare(
-            "SELECT id, language, lemma, lemma_search, pos, learned, explanations_zh, metadata, created_at, updated_at
-             FROM words WHERE language = ? AND lemma_search = ? AND pos = ?",
-        )
+        .prepare(&format!(
+            "{WORD_SELECT} WHERE language = ? AND lemma_search = ? AND pos = ?"
+        ))
         .bind(&[
             JsValue::from_str(language),
             JsValue::from_str(lemma_search),
@@ -555,10 +608,7 @@ async fn patch_word(mut req: Request, env: &Env, id: &str) -> Result<Response> {
     };
     let database = db(env)?;
     let existing = database
-        .prepare(
-            "SELECT id, language, lemma, lemma_search, pos, learned, explanations_zh, metadata, created_at, updated_at
-             FROM words WHERE id = ?",
-        )
+        .prepare(&format!("{WORD_SELECT} WHERE id = ?"))
         .bind(&[JsValue::from_str(id)])?
         .first::<WordRow>(None)
         .await?;
@@ -594,11 +644,12 @@ async fn patch_word(mut req: Request, env: &Env, id: &str) -> Result<Response> {
     } else {
         existing.metadata.clone()
     };
+    let frequency_rank = body.frequency_rank.or(existing.frequency_rank);
     let now = now_secs();
 
     database
         .prepare(
-            "UPDATE words SET lemma = ?, lemma_search = ?, pos = ?, learned = ?, explanations_zh = ?, metadata = ?, updated_at = ?
+            "UPDATE words SET lemma = ?, lemma_search = ?, pos = ?, learned = ?, explanations_zh = ?, metadata = ?, frequency_rank = ?, updated_at = ?
              WHERE id = ?",
         )
         .bind(&[
@@ -608,6 +659,10 @@ async fn patch_word(mut req: Request, env: &Env, id: &str) -> Result<Response> {
             JsValue::from_f64(learned as f64),
             JsValue::from_str(&explanations),
             JsValue::from_str(&metadata),
+            match frequency_rank {
+                Some(r) => JsValue::from_f64(r as f64),
+                None => JsValue::NULL,
+            },
             JsValue::from_f64(now as f64),
             JsValue::from_str(id),
         ])?
@@ -693,16 +748,25 @@ async fn upsert_de_word(
     learned: bool,
     explanations_zh: &[String],
     metadata: Value,
+    frequency_rank: Option<i64>,
 ) -> Result<(String, bool)> {
     let lemma_search = normalize_lemma_search(lemma);
     let now = now_secs();
     let explanations = serde_json::to_string(explanations_zh).unwrap_or_else(|_| "[]".into());
     let meta_str = serde_json::to_string(&metadata).unwrap_or_else(|_| "{}".into());
+    let rank_bind = match frequency_rank {
+        Some(r) => JsValue::from_f64(r as f64),
+        None => JsValue::NULL,
+    };
 
     if let Some(existing) = find_word(database, "de", &lemma_search, pos).await? {
+        let rank_bind = match frequency_rank.or(existing.frequency_rank) {
+            Some(r) => JsValue::from_f64(r as f64),
+            None => JsValue::NULL,
+        };
         database
             .prepare(
-                "UPDATE words SET lemma = ?, learned = ?, explanations_zh = ?, metadata = ?, updated_at = ?
+                "UPDATE words SET lemma = ?, learned = ?, explanations_zh = ?, metadata = ?, frequency_rank = ?, updated_at = ?
                  WHERE id = ?",
             )
             .bind(&[
@@ -710,6 +774,7 @@ async fn upsert_de_word(
                 JsValue::from_f64(if learned { 1.0 } else { 0.0 }),
                 JsValue::from_str(&explanations),
                 JsValue::from_str(&meta_str),
+                rank_bind,
                 JsValue::from_f64(now as f64),
                 JsValue::from_str(&existing.id),
             ])?
@@ -727,8 +792,8 @@ async fn upsert_de_word(
     let id = new_id("w");
     database
         .prepare(
-            "INSERT INTO words (id, language, lemma, lemma_search, pos, learned, explanations_zh, metadata, created_at, updated_at)
-             VALUES (?, 'de', ?, ?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO words (id, language, lemma, lemma_search, pos, learned, explanations_zh, metadata, frequency_rank, created_at, updated_at)
+             VALUES (?, 'de', ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(&[
             JsValue::from_str(&id),
@@ -738,12 +803,77 @@ async fn upsert_de_word(
             JsValue::from_f64(if learned { 1.0 } else { 0.0 }),
             JsValue::from_str(&explanations),
             JsValue::from_str(&meta_str),
+            rank_bind,
             JsValue::from_f64(now as f64),
             JsValue::from_f64(now as f64),
         ])?
         .run()
         .await?;
     Ok((id, false))
+}
+
+async fn apply_frequency_ranks(mut req: Request, env: &Env) -> Result<Response> {
+    let body: FrequencyBody = match req.json().await {
+        Ok(b) => b,
+        Err(_) => return json_err(400, "invalid JSON body"),
+    };
+    if !matches!(body.language.as_str(), "de" | "en" | "ja") {
+        return json_err(400, "language must be de, en, or ja");
+    }
+    if body.ranks.is_empty() {
+        return json_err(400, "ranks map required");
+    }
+    if body.ranks.len() > 80 {
+        return json_err(400, "at most 80 ranks per request");
+    }
+
+    let database = db(env)?;
+    let mut updated = 0u32;
+    for (lemma_search, rank) in &body.ranks {
+        let key = normalize_lemma_search(lemma_search);
+        if key.is_empty() || *rank < 1 {
+            continue;
+        }
+        let hit = database
+            .prepare("SELECT id FROM words WHERE language = ? AND lemma_search = ? LIMIT 1")
+            .bind(&[
+                JsValue::from_str(&body.language),
+                JsValue::from_str(&key),
+            ])?
+            .first::<IdOnly>(None)
+            .await?;
+        if hit.is_none() {
+            continue;
+        }
+        database
+            .prepare(
+                "UPDATE words SET frequency_rank = ?, updated_at = ?
+                 WHERE language = ? AND lemma_search = ?",
+            )
+            .bind(&[
+                JsValue::from_f64(*rank as f64),
+                JsValue::from_f64(now_secs() as f64),
+                JsValue::from_str(&body.language),
+                JsValue::from_str(&key),
+            ])?
+            .run()
+            .await?;
+        updated += 1;
+    }
+
+    crate::json_response(
+        200,
+        &json!({
+            "updated": updated,
+            "submitted": body.ranks.len(),
+        }),
+    )
+}
+
+#[derive(Deserialize)]
+struct IdOnly {
+    #[allow(dead_code)]
+    id: String,
 }
 
 async fn upsert_en_and_link(
@@ -833,6 +963,17 @@ async fn import_csv(mut req: Request, env: &Env) -> Result<Response> {
     let verb_type_i = header_index(&headers, &["verb type", "verb_type", "type"]);
     let gender_i = header_index(&headers, &["gender", "artikel", "article"]);
     let plural_i = header_index(&headers, &["plural", "pluralform"]);
+    let freq_rank_i = header_index(
+        &headers,
+        &[
+            "frequency_rank",
+            "freq_rank",
+            "rank",
+            "usage_rank",
+            "häufigkeit",
+            "haufigkeit",
+        ],
+    );
 
     let data_rows = lines.len().saturating_sub(1);
     // Keep each Worker invocation under D1 subrequest limits; clients should batch.
@@ -908,7 +1049,22 @@ async fn import_csv(mut req: Request, env: &Env) -> Result<Response> {
             }
         }
 
-        match upsert_de_word(&database, lemma, &pos, learned, &explanations_zh, metadata).await {
+        let frequency_rank = freq_rank_i
+            .and_then(|i| cols.get(i))
+            .and_then(|s| s.trim().parse::<i64>().ok())
+            .filter(|n| *n > 0);
+
+        match upsert_de_word(
+            &database,
+            lemma,
+            &pos,
+            learned,
+            &explanations_zh,
+            metadata,
+            frequency_rank,
+        )
+        .await
+        {
             Ok((de_id, was_overwrite)) => {
                 imported += 1;
                 if was_overwrite {
