@@ -8,11 +8,12 @@ use wasm_bindgen::JsValue;
 use worker::*;
 
 const AI_BINDING: &str = "AI";
-/// Current Qwen instruct model on Workers AI (qwen1.5-14b-chat-awq deprecated 2025-10-01).
-const EXPLAIN_MODEL: &str = "@cf/qwen/qwen3.8-27b";
+/// Fast multilingual flash model for short Chinese→DE/EN/JA vocab JSON.
+/// Replaces `@cf/qwen/qwen3.8-27b`, which spent ~25–30s wall time on this task.
+const EXPLAIN_MODEL: &str = "@cf/zai-org/glm-4.7-flash";
 const EXPLAIN_MAX_CHARS: usize = 500;
-/// Room for a short answer JSON. A 2048 cap let default xhigh reasoning run ~1 min.
-const EXPLAIN_MAX_TOKENS: u32 = 1024;
+/// Coach replies are small JSON; keep the cap tight to bound latency.
+const EXPLAIN_MAX_TOKENS: u32 = 512;
 
 #[derive(Debug, Deserialize)]
 pub struct ExplainBody {
@@ -171,10 +172,10 @@ Rules:
         ],
         "max_tokens": EXPLAIN_MAX_TOKENS,
         "temperature": 0.2,
-        // Workers AI reads `reasoning_effort` (`low` | `medium` | `xhigh`, default xhigh).
-        // A nested `reasoning.effort` object is ignored, so the 27B model spends the
-        // whole token budget on a `<think>` block that we then strip.
-        "reasoning_effort": "low",
+        // Prefer structured JSON; strip_reasoning_noise still handles accidental <think>.
+        "response_format": { "type": "json_object" },
+        // GLM flash supports thinking; disable it for this tiny structured task.
+        "chat_template_kwargs": { "enable_thinking": false },
     });
 
     let raw: Value = match ai.run(EXPLAIN_MODEL, &input).await {
