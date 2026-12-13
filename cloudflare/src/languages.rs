@@ -106,7 +106,7 @@ pub struct LinkBody {
 
 #[derive(Debug, Deserialize)]
 pub struct ImportBody {
-    /// verb | noun | adjective
+    /// verb | noun | adjective | adverb
     pub pos: String,
     /// Raw CSV text (header row required).
     pub csv: String,
@@ -972,8 +972,8 @@ async fn import_csv(mut req: Request, env: &Env) -> Result<Response> {
         Err(_) => return json_err(400, "invalid JSON body"),
     };
     let pos = body.pos.trim().to_lowercase();
-    if !matches!(pos.as_str(), "verb" | "noun" | "adjective") {
-        return json_err(400, "pos must be verb, noun, or adjective");
+    if !matches!(pos.as_str(), "verb" | "noun" | "adjective" | "adverb") {
+        return json_err(400, "pos must be verb, noun, adjective, or adverb");
     }
 
     let lines: Vec<&str> = body
@@ -1646,6 +1646,8 @@ fn map_dwds_pos(wortart: &str) -> Option<&'static str> {
         Some("verb")
     } else if w.contains("adjektiv") || w.contains("adj") {
         Some("adjective")
+    } else if w.contains("adverb") {
+        Some("adverb")
     } else {
         None
     }
