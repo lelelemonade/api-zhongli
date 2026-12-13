@@ -11,7 +11,8 @@ const AI_BINDING: &str = "AI";
 /// Current Qwen instruct model on Workers AI (qwen1.5-14b-chat-awq deprecated 2025-10-01).
 const EXPLAIN_MODEL: &str = "@cf/qwen/qwen3.8-27b";
 const EXPLAIN_MAX_CHARS: usize = 500;
-const EXPLAIN_MAX_TOKENS: u32 = 2048;
+/// Room for a short answer JSON. A 2048 cap let default xhigh reasoning run ~1 min.
+const EXPLAIN_MAX_TOKENS: u32 = 1024;
 
 #[derive(Debug, Deserialize)]
 pub struct ExplainBody {
@@ -170,8 +171,10 @@ Rules:
         ],
         "max_tokens": EXPLAIN_MAX_TOKENS,
         "temperature": 0.2,
-        // Keep thinking short so the JSON payload stays in the completion budget.
-        "reasoning": { "effort": "low" },
+        // Workers AI reads `reasoning_effort` (`low` | `medium` | `xhigh`, default xhigh).
+        // A nested `reasoning.effort` object is ignored, so the 27B model spends the
+        // whole token budget on a `<think>` block that we then strip.
+        "reasoning_effort": "low",
     });
 
     let raw: Value = match ai.run(EXPLAIN_MODEL, &input).await {
