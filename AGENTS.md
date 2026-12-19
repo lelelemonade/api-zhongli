@@ -14,12 +14,26 @@ Cloudflare Worker credentials/API for [zhongli.dev](https://zhongli.dev): R2 tem
 | `shared/` | Shared response types + path helpers |
 | `docs/CLOUDFLARE.md` | Secrets, local dev, deploy |
 | `.github/workflows/deploy-cloudflare.yml` | Deploy on push to `main` |
+| `skills/` | Project-owned agent skills (source for `npx skills add ./skills`) |
+| `skills-lock.json` | Lockfile for [`npx skills`](https://skills.sh) installs |
 
 ## Commands
 
 - **Local:** `cd cloudflare && npm install && npx wrangler dev`
 - **Manual deploy:** `cd cloudflare && npx wrangler deploy` (usually prefer CI)
 
+## Agent skills
+
+This repo is ready for the skills package manager; no skills are installed yet.
+
+```bash
+npx skills list
+npx skills add <owner/repo> --skill <name> -a '*' -y --no-gitignore   # remote
+npx skills init my-skill && mv my-skill skills/ && npx skills add ./skills --skill my-skill -a '*' -y --no-gitignore
+npx skills install   # restore from skills-lock.json
+```
+
+Canonical installs land in `.agents/skills/`; commit `skills-lock.json` with any project skills.
 ## Feature workflow (required)
 
 For features/fixes that change the repo, follow the gated flow in [`.cursor/rules/feature-workflow.mdc`](./.cursor/rules/feature-workflow.mdc) (`alwaysApply: true`):
