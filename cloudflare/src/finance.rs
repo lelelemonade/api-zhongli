@@ -176,6 +176,47 @@ struct TransactionRow {
 struct MonthSpendRow {
     month: String,
     spend_cents: i64,
+    #[serde(default)]
+    income_cents: i64,
+}
+
+#[derive(Debug, Deserialize)]
+struct SubscriptionTxnRow {
+    payee: String,
+    amount_cents: i64,
+    month: String,
+    booking_date: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct SubscriptionMonthSpend {
+    month: String,
+    spend_cents: i64,
+}
+
+#[derive(Debug, Serialize)]
+struct SubscriptionOut {
+    payee: String,
+    group_key: String,
+    typical_amount_cents: i64,
+    last_booking_date: Option<String>,
+    charge_count: i64,
+    monthly: Vec<SubscriptionMonthSpend>,
+}
+
+#[derive(Debug, Deserialize)]
+struct BulkPatchRequest {
+    #[serde(default)]
+    updates: Vec<BulkPatchItem>,
+}
+
+#[derive(Debug, Deserialize)]
+struct BulkPatchItem {
+    id: String,
+    #[serde(default)]
+    category: Option<String>,
+    #[serde(default)]
+    is_subscription: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -197,13 +238,6 @@ struct BalanceRow {
     balance_cents: i64,
 }
 
-#[derive(Debug, Deserialize, Serialize)]
-struct SubscriptionAggRow {
-    payee: String,
-    typical_amount_cents: i64,
-    last_booking_date: Option<String>,
-    charge_count: i64,
-}
 
 fn db(env: &Env) -> Result<D1Database> {
     env.d1(BINDING)
@@ -334,6 +368,10 @@ pub async fn handle(req: Request, env: Env, path: &str, method: Method) -> Resul
 
     if path == "/finance/transactions" && method == Method::Get {
         return list_transactions(&req, &env).await;
+    }
+
+    if path == "/finance/transactions/bulk-patch" && method == Method::Post {
+        return bulk_patch_transactions(req, &env).await;
     }
 
     if let Some(rest) = path.strip_prefix("/finance/transactions/") {
@@ -546,6 +584,8 @@ fn normalize_category(raw: &str) -> String {
         "groceries" | "grocery" => "Groceries".into(),
         "rent" => "Rent".into(),
         "electricity" | "power" | "utilities" => "Electricity".into(),
+        "restaurant" | "restaurants" | "dining" => "Restaurant".into(),
+        "withdraw" | "withdrawal" | "atm" | "cash" => "Withdraw".into(),
         "other" | "" => "Other".into(),
         _ => {
             let trimmed = raw.trim();
@@ -556,6 +596,115 @@ fn normalize_category(raw: &str) -> String {
             }
         }
     }
+}
+
+/// Collapse contract IDs / Abo numbers so "DB Vertrieb GmbH Abo 465…" and
+/// "DB Vertrieb GmbH Abo 670…" share one subscription group.
+fn subscription_group_key(payee: &str) -> String {
+    scrub_subscription_payee(payee)
+        .to_lowercase()
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, 'ä' | 'ö' | 'ü' | 'ß') {
+                c
+            } else {
+                ' '
+            }
+        })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn subscription_display_name(payee: &str) -> String {
+    let cleaned = scrub_subscription_payee(payee)
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    if cleaned.is_empty() {
+        payee.trim().to_string()
+    } else {
+        cleaned
+    }
+}
+
+fn scrub_subscription_payee(payee: &str) -> String {
+    let chars: Vec<char> = payee.chars().collect();
+    let mut out = String::with_capacity(payee.len());
+    let mut i = 0;
+    while i < chars.len() {
+        // "Abo" + optional space + digits
+        if matches_ignore_case(&chars[i..], &['a', 'b', 'o']) {
+            let mut j = i + 3;
+            while j < chars.len() && chars[j].is_whitespace() {
+                j += 1;
+            }
+            let digits_start = j;
+            while j < chars.len() && chars[j].is_ascii_digit() {
+                j += 1;
+            }
+            if j > digits_start {
+                out.push(' ');
+                i = j;
+                continue;
+            }
+        }
+        // "zum" + DD.MM.YYYY
+        if matches_ignore_case(&chars[i..], &['z', 'u', 'm']) {
+            let mut j = i + 3;
+            while j < chars.len() && chars[j].is_whitespace() {
+                j += 1;
+            }
+            if is_dotted_date(&chars[j..]) {
+                out.push(' ');
+                i = j + 10;
+                continue;
+            }
+        }
+        // runs of 6+ digits (contract / mandate ids)
+        if chars[i].is_ascii_digit() {
+            let start = i;
+            while i < chars.len() && chars[i].is_ascii_digit() {
+                i += 1;
+            }
+            if i - start >= 6 {
+                out.push(' ');
+            } else {
+                for ch in &chars[start..i] {
+                    out.push(*ch);
+                }
+            }
+            continue;
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+    out
+}
+
+fn matches_ignore_case(haystack: &[char], needle: &[char]) -> bool {
+    if haystack.len() < needle.len() {
+        return false;
+    }
+    haystack
+        .iter()
+        .zip(needle.iter())
+        .all(|(h, n)| h.eq_ignore_ascii_case(n))
+}
+
+fn is_dotted_date(chars: &[char]) -> bool {
+    chars.len() >= 10
+        && chars[0].is_ascii_digit()
+        && chars[1].is_ascii_digit()
+        && chars[2] == '.'
+        && chars[3].is_ascii_digit()
+        && chars[4].is_ascii_digit()
+        && chars[5] == '.'
+        && chars[6].is_ascii_digit()
+        && chars[7].is_ascii_digit()
+        && chars[8].is_ascii_digit()
+        && chars[9].is_ascii_digit()
 }
 
 async fn list_statements(env: &Env) -> Result<Response> {
@@ -716,7 +865,8 @@ async fn overview(env: &Env) -> Result<Response> {
     let monthly_spend = database
         .prepare(
             "SELECT substr(COALESCE(booking_date, value_date, ''), 1, 7) AS month,
-                    SUM(CASE WHEN amount_cents < 0 THEN -amount_cents ELSE 0 END) AS spend_cents
+                    SUM(CASE WHEN amount_cents < 0 THEN -amount_cents ELSE 0 END) AS spend_cents,
+                    SUM(CASE WHEN amount_cents > 0 THEN amount_cents ELSE 0 END) AS income_cents
              FROM finance_transactions
              WHERE COALESCE(booking_date, value_date, '') != ''
              GROUP BY month
@@ -788,20 +938,21 @@ async fn overview(env: &Env) -> Result<Response> {
             .unwrap_or_default();
     }
 
-    let subscriptions = database
+    let subscription_rows = database
         .prepare(
             "SELECT COALESCE(NULLIF(TRIM(payee), ''), '(unknown)') AS payee,
-                    CAST(ROUND(AVG(ABS(amount_cents))) AS INTEGER) AS typical_amount_cents,
-                    MAX(COALESCE(booking_date, value_date)) AS last_booking_date,
-                    COUNT(*) AS charge_count
+                    amount_cents,
+                    substr(COALESCE(booking_date, value_date, ''), 1, 7) AS month,
+                    COALESCE(booking_date, value_date) AS booking_date
              FROM finance_transactions
              WHERE is_subscription = 1 AND amount_cents < 0
-             GROUP BY COALESCE(NULLIF(TRIM(payee), ''), '(unknown)')
-             ORDER BY typical_amount_cents DESC, payee ASC",
+               AND COALESCE(booking_date, value_date, '') != ''",
         )
         .all()
         .await?
-        .results::<SubscriptionAggRow>()?;
+        .results::<SubscriptionTxnRow>()?;
+
+    let subscriptions = aggregate_subscriptions(subscription_rows);
 
     let statement_count = database
         .prepare("SELECT COUNT(*) as c FROM finance_statements")
@@ -828,4 +979,152 @@ async fn overview(env: &Env) -> Result<Response> {
             "subscriptions": subscriptions,
         }),
     )
+}
+
+fn aggregate_subscriptions(rows: Vec<SubscriptionTxnRow>) -> Vec<SubscriptionOut> {
+    use std::collections::BTreeMap;
+
+    struct Acc {
+        display: String,
+        amounts: Vec<i64>,
+        last_booking_date: Option<String>,
+        charge_count: i64,
+        monthly: BTreeMap<String, i64>,
+    }
+
+    let mut groups: BTreeMap<String, Acc> = BTreeMap::new();
+    for row in rows {
+        let key = subscription_group_key(&row.payee);
+        let key = if key.is_empty() {
+            "(unknown)".to_string()
+        } else {
+            key
+        };
+        let display = subscription_display_name(&row.payee);
+        let spend = -row.amount_cents;
+        let entry = groups.entry(key).or_insert_with(|| Acc {
+            display: display.clone(),
+            amounts: Vec::new(),
+            last_booking_date: None,
+            charge_count: 0,
+            monthly: BTreeMap::new(),
+        });
+        if display.len() < entry.display.len() || entry.display == "(unknown)" {
+            entry.display = display;
+        }
+        entry.amounts.push(spend);
+        entry.charge_count += 1;
+        if !row.month.is_empty() {
+            *entry.monthly.entry(row.month).or_insert(0) += spend;
+        }
+        match (&entry.last_booking_date, &row.booking_date) {
+            (None, Some(d)) => entry.last_booking_date = Some(d.clone()),
+            (Some(a), Some(b)) if b > a => entry.last_booking_date = Some(b.clone()),
+            _ => {}
+        }
+    }
+
+    let mut out: Vec<SubscriptionOut> = groups
+        .into_iter()
+        .map(|(group_key, acc)| {
+            let typical = if acc.amounts.is_empty() {
+                0
+            } else {
+                let sum: i64 = acc.amounts.iter().sum();
+                (sum as f64 / acc.amounts.len() as f64).round() as i64
+            };
+            SubscriptionOut {
+                payee: acc.display,
+                group_key,
+                typical_amount_cents: typical,
+                last_booking_date: acc.last_booking_date,
+                charge_count: acc.charge_count,
+                monthly: acc
+                    .monthly
+                    .into_iter()
+                    .map(|(month, spend_cents)| SubscriptionMonthSpend { month, spend_cents })
+                    .collect(),
+            }
+        })
+        .collect();
+
+    out.sort_by(|a, b| {
+        b.typical_amount_cents
+            .cmp(&a.typical_amount_cents)
+            .then_with(|| a.payee.cmp(&b.payee))
+    });
+    out
+}
+
+async fn bulk_patch_transactions(mut req: Request, env: &Env) -> Result<Response> {
+    let body: BulkPatchRequest = match req.json().await {
+        Ok(body) => body,
+        Err(_) => return json_err(400, "invalid JSON body"),
+    };
+
+    if body.updates.is_empty() {
+        return crate::json_response(200, &json!({ "updated": 0 }));
+    }
+    if body.updates.len() > 2000 {
+        return json_err(400, "too many updates (max 2000)");
+    }
+
+    let database = db(env)?;
+    let now = now_secs();
+    let mut updated = 0_i64;
+
+    for item in body.updates {
+        if item.id.trim().is_empty() {
+            continue;
+        }
+        if item.category.is_none() && item.is_subscription.is_none() {
+            continue;
+        }
+
+        let existing = database
+            .prepare(
+                "SELECT category, is_subscription FROM finance_transactions WHERE id = ? LIMIT 1",
+            )
+            .bind(&[JsValue::from_str(&item.id)])?
+            .first::<BulkExistingRow>(None)
+            .await?;
+
+        let Some(row) = existing else {
+            continue;
+        };
+
+        let category = item
+            .category
+            .as_deref()
+            .map(normalize_category)
+            .unwrap_or(row.category);
+        let is_subscription = item
+            .is_subscription
+            .map(|v| if v { 1_i64 } else { 0 })
+            .unwrap_or(row.is_subscription);
+
+        database
+            .prepare(
+                "UPDATE finance_transactions
+                 SET category = ?, is_subscription = ?, updated_at = ?
+                 WHERE id = ?",
+            )
+            .bind(&[
+                JsValue::from_str(&category),
+                JsValue::from_f64(is_subscription as f64),
+                JsValue::from_f64(now as f64),
+                JsValue::from_str(&item.id),
+            ])?
+            .run()
+            .await?;
+        updated += 1;
+    }
+
+    crate::json_response(200, &json!({ "updated": updated }))
+}
+
+#[derive(Debug, Deserialize)]
+struct BulkExistingRow {
+    category: String,
+    is_subscription: i64,
 }
