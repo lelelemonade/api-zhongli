@@ -29,8 +29,13 @@ Response contract for the frontend:
 | `POST` | `/languages/explain` → Workers AI + Azure hybrid Chinese→DE/EN/JA vocabulary coach (admin) |
 | `POST` | `/languages/frequency` → admin batch update of `frequency_rank` (see `cloudflare/scripts/backfill-frequency.mjs`) |
 | `POST` / `PATCH` / `DELETE` | `/languages/*` mutating routes → admin Bearer session (import, links, learned, create) |
+| `POST` | `/finance/write` → **object-read-write** temp credentials scoped to `R2_FINANCE_PREFIX` (default `finance/`; admin Bearer) |
+| `POST` | `/finance/import` → upsert parsed bank statement + transactions (admin; dedupes on `content_sha256`) |
+| `GET` | `/finance/overview` → monthly spend, category breakdown, balances, subscriptions (admin) |
+| `GET` | `/finance/statements`, `/finance/transactions` → list uploads / filterable ledger (admin) |
+| `PATCH` | `/finance/transactions/:id` → edit `category` / `is_subscription` (admin) |
 
-Credentials come from the [R2 Temporary Credentials API](https://developers.cloudflare.com/api/resources/r2/subresources/temporary_credentials/methods/create/), scoped to `R2_PREFIX` (default `stickers/`). Public callers only get read; write requires a passkey-backed session.
+Credentials come from the [R2 Temporary Credentials API](https://developers.cloudflare.com/api/resources/r2/subresources/temporary_credentials/methods/create/), scoped to `R2_PREFIX` (default `stickers/`) for stickers, or `R2_FINANCE_PREFIX` (default `finance/`) for Finance PDFs. Public callers only get sticker read; write and all `/finance/*` require a passkey-backed session.
 
 **Languages D1:** binding `LanguagesDB` → database `zhongli-languages`. Apply migrations with `cd cloudflare && npx wrangler d1 migrations apply zhongli-languages --remote`. Stores lemmas, structured senses (glosses + examples), searchable alternate forms, grammar metadata, and translation links — definitions/audio are still proxied from Wiktionary. `words` is unique on `(language, lemma_search)` (migration `0009`). If `d1_migrations` is missing rows for schema that already exists, run `scripts/repair-d1-migration-history.sql` via `wrangler d1 execute … --file=…` before applying newer migrations.
 

@@ -9,6 +9,18 @@ pub async fn issue_r2_temp_credentials(
     env: &Env,
     permission: &str,
 ) -> std::result::Result<ObjectCredentials, String> {
+    let prefix = env
+        .var("R2_PREFIX")
+        .map(|v| v.to_string())
+        .unwrap_or_else(|_| "stickers/".to_string());
+    issue_r2_temp_credentials_for_prefix(env, permission, &prefix).await
+}
+
+pub async fn issue_r2_temp_credentials_for_prefix(
+    env: &Env,
+    permission: &str,
+    prefix: &str,
+) -> std::result::Result<ObjectCredentials, String> {
     let account_id = env
         .secret("CLOUDFLARE_ACCOUNT_ID")
         .map_err(|_| "missing secret CLOUDFLARE_ACCOUNT_ID".to_string())?
@@ -26,10 +38,6 @@ pub async fn issue_r2_temp_credentials(
         .var("R2_BUCKET")
         .map(|v| v.to_string())
         .unwrap_or_else(|_| "storage-zhongli".to_string());
-    let prefix = env
-        .var("R2_PREFIX")
-        .map(|v| v.to_string())
-        .unwrap_or_else(|_| "stickers/".to_string());
     let ttl_seconds = env
         .var("CREDENTIALS_TTL_SECONDS")
         .ok()
