@@ -352,6 +352,14 @@ pub async fn handle(req: Request, env: Env, path: &str, method: Method) -> Resul
                 return audit_word(&env, id).await;
             }
         }
+        if let Some(id) = rest.strip_suffix("/fix") {
+            if !id.is_empty() && !id.contains('/') && method == Method::Post {
+                if let Err((code, err)) = require_admin(&env, &req) {
+                    return json_err(code, err);
+                }
+                return fix_word_route(&env, id).await;
+            }
+        }
         if let Some(id) = rest.strip_suffix("/senses") {
             if !id.is_empty() && !id.contains('/') && method == Method::Put {
                 if let Err((code, err)) = require_admin(&env, &req) {
@@ -3616,12 +3624,41 @@ async fn fix_next_unfixed_word(env: &Env) -> Result<String> {
     let Some(row) = row else {
         return Ok("idle: no unfixed words".into());
     };
+    match fix_word_by_id(env, &row.id).await? {
+        Some((_final_id, summary)) => Ok(summary),
+        None => Ok(format!("skipped missing id={}", row.id)),
+    }
+}
+
+async fn fix_word_route(env: &Env, id: &str) -> Result<Response> {
+    match fix_word_by_id(env, id).await? {
+        Some((final_id, _)) => get_word(env, &final_id).await,
+        None => json_err(404, "word not found"),
+    }
+}
+
+/// Enrich one vocabulary word (same path as the scheduled cron).
+/// Returns `None` if the id is missing; otherwise `(final_word_id, summary)`.
+/// When a form-of merge redirects the row, `final_word_id` is the surviving target.
+async fn fix_word_by_id(env: &Env, id: &str) -> Result<Option<(String, String)>> {
+    let database = db(env)?;
+    let row = database
+        .prepare(&format!("{WORD_SELECT} WHERE id = ?"))
+        .bind(&[JsValue::from_str(id)])?
+        .first::<WordRow>(None)
+        .await?;
+    let Some(row) = row else {
+        return Ok(None);
+    };
 
     let mut word = word_out(&row);
     let mut clean_lemma = word.lemma.replace('/', "").trim().to_string();
     if clean_lemma.is_empty() {
         mark_word_fixed(&database, &word.id).await?;
-        return Ok(format!("skipped empty lemma id={}", word.id));
+        return Ok(Some((
+            word.id.clone(),
+            format!("skipped empty lemma id={}", word.id),
+        )));
     }
 
     let original_lemma = word.lemma.clone();
@@ -3648,10 +3685,13 @@ async fn fix_next_unfixed_word(env: &Env) -> Result<String> {
                     )
                     .await?;
                     let Some(merged) = load_word_out(&database, &existing.id).await? else {
-                        return Ok(format!(
-                            "merged {} → missing target {}",
-                            original_lemma, existing.id
-                        ));
+                        return Ok(Some((
+                            existing.id.clone(),
+                            format!(
+                                "merged {} → missing target {}",
+                                original_lemma, existing.id
+                            ),
+                        )));
                     };
                     lemma_fix_note = format!(
                         " merged_form={}→{} label={:?}",
@@ -3954,7 +3994,7 @@ async fn fix_next_unfixed_word(env: &Env) -> Result<String> {
 
     mark_word_fixed(&database, &word.id).await?;
 
-    Ok(format!(
+    let summary = format!(
         "fixed id={} lemma={} pos={}->{} ({}) zh={} ({}) examples={}{}",
         word.id,
         word.lemma,
@@ -3969,7 +4009,8 @@ async fn fix_next_unfixed_word(env: &Env) -> Result<String> {
             .map(|e| e.len())
             .unwrap_or(0),
         lemma_fix_note
-    ))
+    );
+    Ok(Some((word.id, summary)))
 }
 
 async fn mark_word_fixed(database: &D1Database, word_id: &str) -> Result<()> {
