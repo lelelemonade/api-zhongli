@@ -1,27 +1,23 @@
-# Repo-root Wrangler config for Cloudflare dashboard Git builds when
-# Root directory = `/` and Deploy command = `npx wrangler deploy`.
-#
-# Without this file, Wrangler treats the repo as a Pages/static project and
-# fails with: "Could not detect a directory containing static files".
-#
-# Preferred local / CI path remains `cloudflare/` (see cloudflare/wrangler.toml).
-# Keep name, routes, vars, and observability in sync with that file.
-
+# Cloudflare Worker config (repo root).
+# Local: `npm install && npx wrangler dev`
+# CI / dashboard Root = `/`: `npx wrangler deploy`
 name = "api-zhongli"
-main = "cloudflare/build/index.js"
+main = "build/index.js"
 compatibility_date = "2026-12-07"
 workers_dev = true
 
 # worker-build 0.9 emits `import source` Wasm imports (needs Wrangler >= 4).
-# Runs inside the worker crate so output lands at cloudflare/build/.
 # Script installs rustup when cargo is missing (Cloudflare Workers Builds).
 [build]
-command = "bash scripts/cf-worker-build.sh --repo-root"
+command = "bash scripts/cf-worker-build.sh"
 
+# Serves https://api.zhongli.dev (zone zhongli.dev must be on Cloudflare).
+# Wrangler creates/updates the DNS hostname on deploy when custom_domain = true.
 [[routes]]
 pattern = "api.zhongli.dev"
 custom_domain = true
 
+# Non-secret defaults. Override per-env as needed.
 [vars]
 R2_BUCKET = "storage-zhongli"
 R2_PREFIX = "stickers/"
@@ -30,16 +26,25 @@ CREDENTIALS_TTL_SECONDS = "3600"
 WEBAUTHN_RP_ID = "zhongli.dev"
 WEBAUTHN_ORIGINS = "https://zhongli.dev,https://lelelemonade.github.io,http://localhost:5173"
 
+# Set secrets with:
+#   npx wrangler secret put CLOUDFLARE_ACCOUNT_ID
+#   npx wrangler secret put CLOUDFLARE_API_TOKEN
+#   npx wrangler secret put R2_ACCESS_KEY_ID
+#   npx wrangler secret put WEBAUTHN_CREDENTIAL_JSON
+#   npx wrangler secret put SESSION_SECRET
+#
+# For local `wrangler dev`, copy `.dev.vars.example` → `.dev.vars`.
+
 [[d1_databases]]
 binding = "LanguagesDB"
 database_name = "zhongli-languages"
 database_id = "f04fba32-cf32-4bb1-b78d-be3724cd3c35"
-migrations_dir = "cloudflare/migrations"
+migrations_dir = "migrations"
 
 [ai]
 binding = "AI"
 
-# Keep in sync with cloudflare/wrangler.toml — up to 5 unfixed words / minute.
+# Up to 5 unfixed words / minute — paced for Azure Translator F0 + Wiktionary politeness.
 [triggers]
 crons = ["* * * * *"]
 

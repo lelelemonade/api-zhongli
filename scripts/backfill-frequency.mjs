@@ -10,12 +10,12 @@
  *   - ADMIN session bearer in FREQUENCY_TOKEN (or pass --token)
  *
  * Usage:
- *   FREQUENCY_TOKEN=… node cloudflare/scripts/backfill-frequency.mjs [--lang de] [--api https://api.zhongli.dev]
- *   FREQUENCY_TOKEN=… node cloudflare/scripts/backfill-frequency.mjs --lang en --batch 20
+ *   FREQUENCY_TOKEN=… node scripts/backfill-frequency.mjs [--lang de] [--api https://api.zhongli.dev]
+ *   FREQUENCY_TOKEN=… node scripts/backfill-frequency.mjs --lang en --batch 20
  *
  * SQL mode (direct D1 — no Worker CPU limits):
- *   node cloudflare/scripts/backfill-frequency.mjs --lang en --sql cloudflare/scripts/.cache/en-frequency.sql
- *   cd cloudflare && npx wrangler d1 execute zhongli-languages --remote --file=scripts/.cache/en-frequency.sql
+ *   node scripts/backfill-frequency.mjs --lang en --sql scripts/.cache/en-frequency.sql
+ *   npx wrangler d1 execute zhongli-languages --remote --file=scripts/.cache/en-frequency.sql
  */
 import { readFileSync, existsSync, writeFileSync, mkdirSync } from 'node:fs';
 import { join, dirname } from 'node:path';

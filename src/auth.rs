@@ -1,8 +1,7 @@
 use base64::{engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD}, Engine};
-use hmac::{Hmac, Mac};
+use hmac::{Hmac, KeyInit, Mac};
 use p256::ecdsa::{signature::Verifier, Signature, VerifyingKey};
-use p256::elliptic_curve::sec1::FromEncodedPoint;
-use p256::{EncodedPoint, PublicKey};
+use p256::PublicKey;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use worker::*;
@@ -179,7 +178,7 @@ fn hmac_verify(secret: &str, message: &str, signature: &str) -> Result<(), Strin
 
 fn random_bytes(len: usize) -> Result<Vec<u8>, String> {
     let mut buf = vec![0u8; len];
-    getrandom::getrandom(&mut buf).map_err(|e| format!("rng failed: {e}"))?;
+    getrandom::fill(&mut buf).map_err(|e| format!("rng failed: {e}"))?;
     Ok(buf)
 }
 
@@ -237,13 +236,9 @@ fn verifying_key_from_jwk(jwk: &PublicKeyJwk) -> Result<VerifyingKey, String> {
     uncompressed.push(0x04);
     uncompressed.extend_from_slice(&x);
     uncompressed.extend_from_slice(&y);
-    let point = EncodedPoint::from_bytes(&uncompressed)
-        .map_err(|_| "invalid public key point".to_string())?;
-    let public = PublicKey::from_encoded_point(&point);
-    if bool::from(public.is_none()) {
-        return Err("public key point not on curve".to_string());
-    }
-    Ok(VerifyingKey::from(public.unwrap()))
+    let public = PublicKey::from_sec1_bytes(&uncompressed)
+        .map_err(|_| "public key point not on curve".to_string())?;
+    Ok(VerifyingKey::from(public))
 }
 
 pub fn verify_assertion(env: &Env, body: &VerifyRequest) -> Result<SessionResponse, String> {

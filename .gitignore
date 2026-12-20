@@ -1,11 +1,9 @@
 target
 node_modules
 .wrangler
+build
 .idea
 .openidea
-cloudflare/build
-cloudflare/scripts/.cache
-cloudflare/.dev.vars
-cloudflare/.env
+scripts/.cache
 .env
 .dev.vars

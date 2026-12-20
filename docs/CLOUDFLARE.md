@@ -1,6 +1,6 @@
 # Cloudflare Worker (R2 credentials API)
 
-This repo is a single Cloudflare Worker (`cloudflare/` crate `api-zhongli-cf`) that mints short-lived R2 credentials for the stickers flow on [zhongli.dev](https://zhongli.dev).
+This repo is a single Cloudflare Worker (crate `api-zhongli`) that mints short-lived R2 credentials for the stickers flow on [zhongli.dev](https://zhongli.dev).
 
 Response contract for the frontend:
 
@@ -27,7 +27,7 @@ Response contract for the frontend:
 | `GET` | `/languages/stats`, `/languages/words`, `/languages/words/:id`, `/languages/wiktionary` → public vocabulary read (words sorted by `frequency_rank`, most common first) |
 | `POST` | `/languages/translate` → Azure Translator F0 proxy (admin; D1-cached; EN/DE → `zh-Hans` by default) |
 | `POST` | `/languages/explain` → Workers AI + Azure hybrid Chinese→DE/EN/JA vocabulary coach (admin) |
-| `POST` | `/languages/frequency` → admin batch update of `frequency_rank` (see `cloudflare/scripts/backfill-frequency.mjs`) |
+| `POST` | `/languages/frequency` → admin batch update of `frequency_rank` (see `scripts/backfill-frequency.mjs`) |
 | `POST` / `PATCH` / `DELETE` | `/languages/*` mutating routes → admin Bearer session (import, links, learned, create) |
 | `POST` | `/finance/write` → **object-read-write** temp credentials scoped to `R2_FINANCE_PREFIX` (default `finance/`; admin Bearer) |
 | `POST` | `/finance/import` → upsert parsed bank statement + transactions (admin; dedupes on `content_sha256`) |
@@ -39,7 +39,7 @@ Response contract for the frontend:
 
 Credentials come from the [R2 Temporary Credentials API](https://developers.cloudflare.com/api/resources/r2/subresources/temporary_credentials/methods/create/), scoped to `R2_PREFIX` (default `stickers/`) for stickers, or `R2_FINANCE_PREFIX` (default `finance/`) for Finance PDFs. Public callers only get sticker read; write and all `/finance/*` require a passkey-backed session.
 
-**Languages D1:** binding `LanguagesDB` → database `zhongli-languages`. Apply migrations with `cd cloudflare && npx wrangler d1 migrations apply zhongli-languages --remote`. Stores lemmas, structured senses (glosses + examples), searchable alternate forms, grammar metadata, and translation links — definitions/audio are still proxied from Wiktionary. `words` is unique on `(language, lemma_search)` (migration `0009`). If `d1_migrations` is missing rows for schema that already exists, run `scripts/repair-d1-migration-history.sql` via `wrangler d1 execute … --file=…` before applying newer migrations.
+**Languages D1:** binding `LanguagesDB` → database `zhongli-languages`. Apply migrations with `npx wrangler d1 migrations apply zhongli-languages --remote`. Stores lemmas, structured senses (glosses + examples), searchable alternate forms, grammar metadata, and translation links — definitions/audio are still proxied from Wiktionary. `words` is unique on `(language, lemma_search)` (migration `0009`). If `d1_migrations` is missing rows for schema that already exists, run `scripts/repair-d1-migration-history.sql` via `wrangler d1 execute … --file=…` before applying newer migrations.
 
 **Word-fix cron:** Cloudflare Cron Trigger `* * * * *` (every minute) runs `languages::run_scheduled_word_fix`. Each tick processes up to **5** `words.fixed = 0` rows (oldest `created_at` first). For each word it may rewrite an inflected surface to its dictionary lemma (Wiktionary “form of”, plus DWDS for German), merge into an existing lemma row when needed, and keep the old surface in `word_forms` with the Wiktionary inflection label. It then rebuilds Chinese definitions + lemma-language examples into `word_senses` / `word_sense_examples`, corrects `pos`, refreshes EN/JA translation links (Azure Dictionary + Wiktionary), and sets `fixed = 1`. Cadence is 5 words/min to stay within Azure Translator F0 and Wiktionary politeness. Requires the same Azure Translator secrets as `/languages/translate`.
 
@@ -102,11 +102,9 @@ Dashboard right sidebar / Workers overview → **Account ID** → secret `CLOUDF
 
 ## 2. Configure the Worker
 
-From `cloudflare/`:
+From the repo root:
 
 ```bash
-cd cloudflare
-
 # Non-secret vars (edit wrangler.toml or override):
 #   R2_BUCKET=storage-zhongli
 #   R2_PREFIX=stickers/
@@ -120,6 +118,7 @@ npx wrangler secret put R2_ACCESS_KEY_ID
 Local dev:
 
 ```bash
+npm install
 cp .dev.vars.example .dev.vars
 # edit .dev.vars
 rustup target add wasm32-unknown-unknown
@@ -146,14 +145,14 @@ This is a **Worker**, not a Pages/static site. If the dashboard Root directory i
 
 `Could not detect a directory containing static files`
 
-Use either:
+Recommended dashboard settings:
 
-| Setting | Recommended | Also works |
-|---------|-------------|------------|
-| Project type | Worker (not Pages) | — |
-| Root directory | `cloudflare` | `/` (uses repo-root `wrangler.toml`) |
-| Build command | None (Wrangler runs `[build]`) | — |
-| Deploy command | `npx wrangler deploy` | — |
+| Setting | Value |
+|---------|-------|
+| Project type | Worker (not Pages) |
+| Root directory | `/` |
+| Build command | None (Wrangler runs `[build]`) |
+| Deploy command | `npx wrangler deploy` |
 
 Workers Builds’ image has Node/npm but **not** Rust (`cargo: not found` if you only run `npx wrangler deploy`). The Wrangler `[build]` command runs [`scripts/cf-worker-build.sh`](../scripts/cf-worker-build.sh), which installs rustup + `wasm32-unknown-unknown` when cargo is missing, then runs `worker-build`.
 
@@ -186,7 +185,7 @@ curl -sS -X POST "https://api.zhongli.dev/" | jq .
 Prerequisites: Rust `wasm32-unknown-unknown` target, Node/npm, Cloudflare login, zone `zhongli.dev` on the same account.
 
 ```bash
-cd cloudflare
+npm install
 rustup target add wasm32-unknown-unknown
 npx wrangler login          # once
 npx wrangler secret put CLOUDFLARE_ACCOUNT_ID
@@ -244,7 +243,6 @@ Never commit `.dev.vars` or real tokens.
 **Azure Translator setup:** create F0 via CLI if the portal create blade fails (`az cognitiveservices account create … --kind TextTranslation --sku F0 --location global`), then:
 
 ```bash
-cd cloudflare
 npx wrangler secret put AZURE_TRANSLATOR_KEY
 npx wrangler secret put AZURE_TRANSLATOR_REGION   # value: global
 npx wrangler d1 migrations apply zhongli-languages --remote

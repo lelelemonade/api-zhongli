@@ -14,9 +14,6 @@ concurrency:
 jobs:
   release:
     runs-on: ubuntu-latest
-    defaults:
-      run:
-        working-directory: cloudflare
     steps:
       - uses: actions/checkout@v7
 
@@ -32,8 +29,8 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             target
-            cloudflare/build
-          key: ${{ runner.os }}-cf-wasm-${{ hashFiles('Cargo.lock', 'cloudflare/Cargo.toml', 'shared/Cargo.toml') }}
+            build
+          key: ${{ runner.os }}-cf-wasm-${{ hashFiles('Cargo.lock', 'Cargo.toml') }}
 
       # Deploy first. Uploading secrets via wrangler-action before deploy fails when
       # the latest Worker version is not yet the live deployment ("Secret edit failed").
@@ -42,8 +39,7 @@ jobs:
         with:
           apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-          workingDirectory: cloudflare
-          wranglerVersion: "4.173.1"
+          wranglerVersion: "4.176.0"
           command: deploy
         env:
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}

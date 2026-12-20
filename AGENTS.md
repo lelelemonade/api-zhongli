@@ -10,8 +10,8 @@ Cloudflare Worker credentials/API for [zhongli.dev](https://zhongli.dev): R2 tem
 
 | Path | Role |
 |------|------|
-| `cloudflare/` | Rust Worker (`workers-rs` + wrangler) |
-| `shared/` | Shared response types + path helpers |
+| `src/` | Rust Worker (`workers-rs` + wrangler) |
+| `migrations/` | D1 SQL migrations |
 | `docs/CLOUDFLARE.md` | Secrets, local dev, deploy |
 | `.github/workflows/deploy-cloudflare.yml` | Deploy on push to `main` |
 | `skills/` | Project-owned agent skills (source for `npx skills add ./skills`) |
@@ -19,8 +19,8 @@ Cloudflare Worker credentials/API for [zhongli.dev](https://zhongli.dev): R2 tem
 
 ## Commands
 
-- **Local:** `cd cloudflare && npm install && npx wrangler dev`
-- **Manual deploy:** `cd cloudflare && npx wrangler deploy` (usually prefer CI)
+- **Local:** `npm install && npx wrangler dev`
+- **Manual deploy:** `npx wrangler deploy` (usually prefer CI)
 
 ## Agent skills
 
@@ -48,4 +48,3 @@ For features/fixes that change the repo, follow the gated flow in [`.cursor/rule
 - Prefer focused diffs; avoid unrelated refactors.
 - Never commit secrets (`WEBAUTHN_*`, `SESSION_SECRET`, R2 keys, Cloudflare tokens).
 - Keep Worker error handling and auth gates consistent with existing `/auth/*`, `/write`, and `/languages/*` patterns.
-
