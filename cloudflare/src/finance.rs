@@ -10,7 +10,14 @@ use crate::auth;
 use crate::credentials;
 
 const BINDING: &str = "LanguagesDB";
+const AI_BINDING: &str = "AI";
 const DEFAULT_FINANCE_PREFIX: &str = "finance/";
+/// Cheap instruct model for payee → category labels.
+const CLASSIFY_MODEL: &str = "@cf/meta/llama-3.2-1b-instruct";
+const CLASSIFY_BATCH: usize = 40;
+const CLASSIFY_MAX_TOKENS: u32 = 1024;
+const CLASSIFY_DEFAULT_LIMIT: usize = 300;
+const CLASSIFY_MAX_LIMIT: usize = 1000;
 
 #[derive(Debug, Deserialize)]
 struct ImportRequest {
@@ -211,6 +218,33 @@ struct BulkPatchRequest {
 }
 
 #[derive(Debug, Deserialize)]
+struct ClassifyRequest {
+    /// Max Other rows to consider (default 300, max 1000).
+    #[serde(default)]
+    limit: Option<usize>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ClassifyTxnRow {
+    id: String,
+    payee: Option<String>,
+    description: Option<String>,
+    reference: Option<String>,
+    amount_cents: i64,
+}
+
+#[derive(Debug, Deserialize)]
+struct LlmClassifyPayload {
+    results: Option<Vec<LlmClassifyItem>>,
+}
+
+#[derive(Debug, Deserialize)]
+struct LlmClassifyItem {
+    id: Option<String>,
+    category: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
 struct BulkPatchItem {
     id: String,
     #[serde(default)]
@@ -372,6 +406,10 @@ pub async fn handle(req: Request, env: Env, path: &str, method: Method) -> Resul
 
     if path == "/finance/transactions/bulk-patch" && method == Method::Post {
         return bulk_patch_transactions(req, &env).await;
+    }
+
+    if path == "/finance/transactions/classify" && method == Method::Post {
+        return classify_other_transactions(req, &env).await;
     }
 
     if let Some(rest) = path.strip_prefix("/finance/transactions/") {
@@ -586,16 +624,32 @@ fn normalize_category(raw: &str) -> String {
         "electricity" | "power" | "utilities" => "Electricity".into(),
         "restaurant" | "restaurants" | "dining" => "Restaurant".into(),
         "withdraw" | "withdrawal" | "atm" | "cash" => "Withdraw".into(),
+        "income" | "salary" | "gehalt" | "lohn" | "payroll" => "Income".into(),
         "other" | "" => "Other".into(),
         _ => {
             let trimmed = raw.trim();
             if trimmed.is_empty() {
                 "Other".into()
             } else {
-                trimmed.to_string()
+                // Only allow the known enum — never persist free-form AI drift.
+                "Other".into()
             }
         }
     }
+}
+
+fn is_allowed_category(raw: &str) -> bool {
+    matches!(
+        normalize_category(raw).as_str(),
+        "Travel"
+            | "Groceries"
+            | "Rent"
+            | "Electricity"
+            | "Restaurant"
+            | "Withdraw"
+            | "Income"
+            | "Other"
+    )
 }
 
 /// Collapse contract IDs / Abo numbers so "DB Vertrieb GmbH Abo 465…" and
@@ -926,6 +980,7 @@ async fn overview(env: &Env) -> Result<Response> {
             "SELECT category,
                     SUM(CASE WHEN amount_cents < 0 THEN -amount_cents ELSE 0 END) AS spend_cents
              FROM finance_transactions
+             WHERE category != 'Income'
              GROUP BY category
              ORDER BY spend_cents DESC",
         )
@@ -940,6 +995,7 @@ async fn overview(env: &Env) -> Result<Response> {
                     SUM(CASE WHEN amount_cents < 0 THEN -amount_cents ELSE 0 END) AS spend_cents
              FROM finance_transactions
              WHERE COALESCE(booking_date, value_date, '') != ''
+               AND category != 'Income'
              GROUP BY month, category
              ORDER BY month ASC, category ASC",
         )
@@ -1099,6 +1155,229 @@ fn aggregate_subscriptions(rows: Vec<SubscriptionTxnRow>) -> Vec<SubscriptionOut
             .then_with(|| a.payee.cmp(&b.payee))
     });
     out
+}
+
+async fn classify_other_transactions(mut req: Request, env: &Env) -> Result<Response> {
+    let body: ClassifyRequest = match req.json().await {
+        Ok(body) => body,
+        Err(_) => ClassifyRequest { limit: None },
+    };
+    let limit = body
+        .limit
+        .unwrap_or(CLASSIFY_DEFAULT_LIMIT)
+        .clamp(1, CLASSIFY_MAX_LIMIT);
+
+    let database = db(env)?;
+    let rows = database
+        .prepare(
+            "SELECT id, payee, description, reference, amount_cents
+             FROM finance_transactions
+             WHERE category = 'Other'
+             ORDER BY COALESCE(booking_date, value_date, '') DESC, id ASC
+             LIMIT ?",
+        )
+        .bind(&[JsValue::from_f64(limit as f64)])?
+        .all()
+        .await?
+        .results::<ClassifyTxnRow>()?;
+
+    if rows.is_empty() {
+        return crate::json_response(
+            200,
+            &json!({
+                "updated": 0,
+                "scanned": 0,
+                "model": CLASSIFY_MODEL,
+            }),
+        );
+    }
+
+    let ai = match env.ai(AI_BINDING) {
+        Ok(ai) => ai,
+        Err(_) => return json_err(503, "Workers AI binding unavailable"),
+    };
+
+    let scanned = rows.len();
+    let mut updated = 0_i64;
+    let now = now_secs();
+
+    for chunk in rows.chunks(CLASSIFY_BATCH) {
+        let labels = match classify_chunk_with_ai(&ai, chunk).await {
+            Ok(map) => map,
+            Err(err) => {
+                console_error!("finance classify batch failed: {err}");
+                continue;
+            }
+        };
+
+        for txn in chunk {
+            let Some(raw_cat) = labels.get(&txn.id) else {
+                continue;
+            };
+            let category = normalize_category(raw_cat);
+            if category == "Other" {
+                continue;
+            }
+
+            let existing = database
+                .prepare(
+                    "SELECT category, is_subscription FROM finance_transactions WHERE id = ? LIMIT 1",
+                )
+                .bind(&[JsValue::from_str(&txn.id)])?
+                .first::<BulkExistingRow>(None)
+                .await?;
+
+            let Some(row) = existing else {
+                continue;
+            };
+            // Never overwrite a non-Other category (manual edits / races).
+            if row.category != "Other" {
+                continue;
+            }
+
+            database
+                .prepare(
+                    "UPDATE finance_transactions
+                     SET category = ?, updated_at = ?
+                     WHERE id = ? AND category = 'Other'",
+                )
+                .bind(&[
+                    JsValue::from_str(&category),
+                    JsValue::from_f64(now as f64),
+                    JsValue::from_str(&txn.id),
+                ])?
+                .run()
+                .await?;
+            updated += 1;
+        }
+    }
+
+    crate::json_response(
+        200,
+        &json!({
+            "updated": updated,
+            "scanned": scanned,
+            "model": CLASSIFY_MODEL,
+        }),
+    )
+}
+
+async fn classify_chunk_with_ai(
+    ai: &Ai,
+    chunk: &[ClassifyTxnRow],
+) -> std::result::Result<std::collections::HashMap<String, String>, String> {
+    use std::collections::HashMap;
+
+    let system = r#"You classify German bank transactions into exactly one category.
+Reply with ONLY valid JSON (no markdown):
+{"results":[{"id":"<id>","category":"<Category>"}]}
+Allowed category values (exact spelling):
+Travel, Groceries, Rent, Electricity, Restaurant, Withdraw, Income, Other
+Rules:
+- Income: salary/payroll/GEHALT/Lohn/Gehalt, employer deposits, tax refunds, positive wage credits.
+- Withdraw: ATM/Bargeld/Geldautomat/cash withdrawal.
+- Groceries: supermarket/discounter (Netto, REWE, Aldi, Lidl, Edeka, Paschmann, …).
+- Restaurant: restaurants, cafes, bars, takeaway food.
+- Travel: trains, flights, hotels, rideshares, booking sites.
+- Rent: rent/Miete/housing.
+- Electricity: power/gas/water utilities (Stadtwerke, Vattenfall, …).
+- Other: only when none of the above fit (e.g. random PayPal P2P, unknown shops).
+Use payee + description + amount sign (positive=credit, negative=debit). One result per input id."#;
+
+    let mut lines = Vec::with_capacity(chunk.len());
+    for txn in chunk {
+        let payee = txn.payee.as_deref().unwrap_or("").replace('\n', " ");
+        let description = txn.description.as_deref().unwrap_or("").replace('\n', " ");
+        let reference = txn.reference.as_deref().unwrap_or("").replace('\n', " ");
+        let desc = truncate_chars(&description, 160);
+        let pay = truncate_chars(&payee, 120);
+        let refer = truncate_chars(&reference, 80);
+        lines.push(format!(
+            "- id={} amount_cents={} payee={} description={} reference={}",
+            txn.id, txn.amount_cents, pay, desc, refer
+        ));
+    }
+    let user = format!(
+        "Classify these {} transactions:\n{}",
+        chunk.len(),
+        lines.join("\n")
+    );
+
+    let input = json!({
+        "messages": [
+            { "role": "system", "content": system },
+            { "role": "user", "content": user }
+        ],
+        "max_tokens": CLASSIFY_MAX_TOKENS,
+        "temperature": 0.0,
+        "response_format": { "type": "json_object" },
+    });
+
+    let raw: Value = ai
+        .run(CLASSIFY_MODEL, &input)
+        .await
+        .map_err(|e| format!("Workers AI run failed: {e}"))?;
+
+    let text = extract_ai_text(&raw).unwrap_or_default();
+    let parsed: LlmClassifyPayload = parse_classify_json(&text)
+        .ok_or_else(|| format!("failed to parse classify JSON: {}", truncate_chars(&text, 200)))?;
+
+    let mut out = HashMap::new();
+    for item in parsed.results.unwrap_or_default() {
+        let Some(id) = item.id.filter(|s| !s.trim().is_empty()) else {
+            continue;
+        };
+        let Some(cat) = item.category.filter(|s| !s.trim().is_empty()) else {
+            continue;
+        };
+        if is_allowed_category(&cat) {
+            out.insert(id, normalize_category(&cat));
+        }
+    }
+    Ok(out)
+}
+
+fn truncate_chars(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        return s.to_string();
+    }
+    s.chars().take(max).collect::<String>() + "…"
+}
+
+fn extract_ai_text(raw: &Value) -> Option<String> {
+    if let Some(s) = raw.get("response").and_then(|v| v.as_str()) {
+        return Some(s.to_string());
+    }
+    if let Some(s) = raw.as_str() {
+        return Some(s.to_string());
+    }
+    if let Some(s) = raw.pointer("/result/response").and_then(|v| v.as_str()) {
+        return Some(s.to_string());
+    }
+    if let Some(s) = raw
+        .pointer("/choices/0/message/content")
+        .and_then(|v| v.as_str())
+    {
+        return Some(s.to_string());
+    }
+    if let Some(s) = raw
+        .pointer("/result/choices/0/message/content")
+        .and_then(|v| v.as_str())
+    {
+        return Some(s.to_string());
+    }
+    None
+}
+
+fn parse_classify_json(text: &str) -> Option<LlmClassifyPayload> {
+    let trimmed = text.trim();
+    let json_slice = if let Some(start) = trimmed.find('{') {
+        let end = trimmed.rfind('}')?;
+        &trimmed[start..=end]
+    } else {
+        trimmed
+    };
+    serde_json::from_str(json_slice).ok()
 }
 
 async fn bulk_patch_transactions(mut req: Request, env: &Env) -> Result<Response> {
