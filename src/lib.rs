@@ -3,9 +3,10 @@ mod credentials;
 mod explain;
 mod finance;
 mod languages;
+mod shared;
 mod usage;
 
-use api_zhongli_shared::{
+use shared::{
     is_auth_assertion_options_path, is_auth_register_path, is_auth_session_path,
     is_auth_verify_path, is_credentials_path, is_finance_path, is_languages_path, is_usage_path,
     is_write_credentials_path, ErrorResponse, CORS_ALLOW_HEADERS, CORS_ALLOW_METHODS,

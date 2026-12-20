@@ -37,20 +37,5 @@ fi
 
 cargo install -q "worker-build@0.9.0"
 
-case "${1:-}" in
-  --cloudflare-dir)
-    # Invoked with cwd/root expected to be cloudflare/ (dashboard Root = cloudflare
-    # or local `cd cloudflare && wrangler deploy`).
-    cd "$ROOT/cloudflare"
-    worker-build --release
-    ;;
-  ""|--repo-root)
-    # Invoked from repo root (dashboard Root = /).
-    cd "$ROOT/cloudflare"
-    worker-build --release
-    ;;
-  *)
-    echo "usage: $0 [--repo-root|--cloudflare-dir]" >&2
-    exit 2
-    ;;
-esac
+cd "$ROOT"
+worker-build --release

@@ -1,7 +1,7 @@
 //! Languages vocabulary API backed by D1.
 
 use crate::auth;
-use api_zhongli_shared::ErrorResponse;
+use crate::shared::ErrorResponse;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -203,7 +203,7 @@ fn now_secs() -> i64 {
 
 fn new_id(prefix: &str) -> String {
     let mut bytes = [0u8; 10];
-    let _ = getrandom::getrandom(&mut bytes);
+    let _ = getrandom::fill(&mut bytes);
     let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
     format!("{prefix}_{hex}")
 }

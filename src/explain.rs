@@ -1,7 +1,7 @@
 //! Passkey-gated Chinese → multilingual vocabulary explain via Workers AI + Azure.
 
 use crate::languages::{self, WordRow};
-use api_zhongli_shared::ErrorResponse;
+use crate::shared::ErrorResponse;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use wasm_bindgen::JsValue;

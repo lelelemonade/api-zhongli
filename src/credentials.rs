@@ -1,4 +1,4 @@
-use api_zhongli_shared::ObjectCredentials;
+use crate::shared::ObjectCredentials;
 use jiff::{Timestamp, ToSpan};
 use serde::Deserialize;
 use worker::*;

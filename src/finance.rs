@@ -1,6 +1,6 @@
 //! Passkey-gated personal finance API (bank statements on D1 + PDFs on R2).
 
-use api_zhongli_shared::ErrorResponse;
+use crate::shared::ErrorResponse;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use wasm_bindgen::JsValue;
@@ -284,7 +284,7 @@ fn now_secs() -> i64 {
 
 fn new_id(prefix: &str) -> String {
     let mut bytes = [0u8; 10];
-    let _ = getrandom::getrandom(&mut bytes);
+    let _ = getrandom::fill(&mut bytes);
     let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
     format!("{prefix}_{hex}")
 }
