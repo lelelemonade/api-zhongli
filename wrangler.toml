@@ -38,7 +38,7 @@ migrations_dir = "cloudflare/migrations"
 [ai]
 binding = "AI"
 
-# Keep in sync with cloudflare/wrangler.toml — 1 unfixed word / minute.
+# Keep in sync with cloudflare/wrangler.toml — up to 5 unfixed words / minute.
 [triggers]
 crons = ["* * * * *"]
 
