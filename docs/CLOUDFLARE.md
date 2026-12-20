@@ -35,7 +35,7 @@ Response contract for the frontend:
 | `GET` | `/finance/statements`, `/finance/transactions` → list uploads / filterable ledger (admin) |
 | `PATCH` | `/finance/transactions/:id` → edit `category` / `is_subscription` (admin) |
 | `POST` | `/finance/transactions/bulk-patch` → batch edit `category` / `is_subscription` (admin) |
-| `POST` | `/finance/transactions/classify` → Workers AI (`llama-3.2-1b`) backfill of `Other` → Travel/Groceries/Rent/Electricity/Restaurant/Withdraw/Income (admin; never overwrites non-Other) |
+| `POST` | `/finance/transactions/classify` → Workers AI (`granite-4.0-h-micro`) backfill of `Other` → Travel/Groceries/Rent/Electricity/Restaurant/Withdraw/Income (admin; never overwrites non-Other) |
 
 Credentials come from the [R2 Temporary Credentials API](https://developers.cloudflare.com/api/resources/r2/subresources/temporary_credentials/methods/create/), scoped to `R2_PREFIX` (default `stickers/`) for stickers, or `R2_FINANCE_PREFIX` (default `finance/`) for Finance PDFs. Public callers only get sticker read; write and all `/finance/*` require a passkey-backed session.
 
