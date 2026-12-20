@@ -69,6 +69,11 @@ pub fn is_usage_path(path: &str) -> bool {
     matches!(path, "/usage" | "/usage/")
 }
 
+/// Passkey-gated personal finance API (D1 + R2 statements).
+pub fn is_finance_path(path: &str) -> bool {
+    path == "/finance" || path == "/finance/" || path.starts_with("/finance/")
+}
+
 pub const CORS_ALLOW_ORIGIN: &str = "*";
 pub const CORS_ALLOW_METHODS: &str = "GET, POST, PATCH, DELETE, OPTIONS";
 pub const CORS_ALLOW_HEADERS: &str = "Content-Type, Authorization";

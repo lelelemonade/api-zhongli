@@ -1,0 +1,831 @@
+//! Passkey-gated personal finance API (bank statements on D1 + PDFs on R2).
+
+use api_zhongli_shared::ErrorResponse;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use wasm_bindgen::JsValue;
+use worker::*;
+
+use crate::auth;
+use crate::credentials;
+
+const BINDING: &str = "LanguagesDB";
+const DEFAULT_FINANCE_PREFIX: &str = "finance/";
+
+#[derive(Debug, Deserialize)]
+struct ImportRequest {
+    r2_key: String,
+    filename: String,
+    content_sha256: String,
+    #[serde(default)]
+    account_iban: Option<String>,
+    #[serde(default)]
+    account_number: Option<String>,
+    #[serde(default)]
+    period_start: Option<String>,
+    #[serde(default)]
+    period_end: Option<String>,
+    #[serde(default)]
+    opening_balance_cents: Option<i64>,
+    #[serde(default)]
+    closing_balance_cents: Option<i64>,
+    #[serde(default = "default_currency")]
+    currency: String,
+    #[serde(default)]
+    raw_meta: Value,
+    #[serde(default)]
+    transactions: Vec<ImportTransaction>,
+}
+
+fn default_currency() -> String {
+    "EUR".into()
+}
+
+#[derive(Debug, Deserialize)]
+struct ImportTransaction {
+    #[serde(default)]
+    booking_date: Option<String>,
+    #[serde(default)]
+    value_date: Option<String>,
+    amount_cents: i64,
+    #[serde(default = "default_currency")]
+    currency: String,
+    #[serde(default)]
+    payee: Option<String>,
+    #[serde(default)]
+    description: Option<String>,
+    #[serde(default)]
+    reference: Option<String>,
+    #[serde(default)]
+    balance_after_cents: Option<i64>,
+    #[serde(default = "default_category")]
+    category: String,
+    #[serde(default)]
+    is_subscription: bool,
+    #[serde(default)]
+    raw: Value,
+}
+
+fn default_category() -> String {
+    "Other".into()
+}
+
+#[derive(Debug, Deserialize)]
+struct PatchTransactionRequest {
+    #[serde(default)]
+    category: Option<String>,
+    #[serde(default)]
+    is_subscription: Option<bool>,
+}
+
+#[derive(Debug, Serialize)]
+struct StatementOut {
+    id: String,
+    r2_key: String,
+    filename: String,
+    content_sha256: String,
+    account_iban: Option<String>,
+    account_number: Option<String>,
+    period_start: Option<String>,
+    period_end: Option<String>,
+    opening_balance_cents: Option<i64>,
+    closing_balance_cents: Option<i64>,
+    currency: String,
+    raw_meta: Value,
+    transaction_count: i64,
+    created_at: i64,
+    updated_at: i64,
+}
+
+#[derive(Debug, Serialize)]
+struct TransactionOut {
+    id: String,
+    statement_id: String,
+    booking_date: Option<String>,
+    value_date: Option<String>,
+    amount_cents: i64,
+    currency: String,
+    payee: Option<String>,
+    description: Option<String>,
+    reference: Option<String>,
+    balance_after_cents: Option<i64>,
+    category: String,
+    is_subscription: bool,
+    raw: Value,
+    created_at: i64,
+    updated_at: i64,
+}
+
+#[derive(Debug, Deserialize)]
+struct StatementRow {
+    id: String,
+    r2_key: String,
+    filename: String,
+    content_sha256: String,
+    account_iban: Option<String>,
+    account_number: Option<String>,
+    period_start: Option<String>,
+    period_end: Option<String>,
+    opening_balance_cents: Option<i64>,
+    closing_balance_cents: Option<i64>,
+    currency: String,
+    raw_meta: String,
+    created_at: i64,
+    updated_at: i64,
+}
+
+#[derive(Debug, Deserialize)]
+struct StatementCountRow {
+    id: String,
+    r2_key: String,
+    filename: String,
+    content_sha256: String,
+    account_iban: Option<String>,
+    account_number: Option<String>,
+    period_start: Option<String>,
+    period_end: Option<String>,
+    opening_balance_cents: Option<i64>,
+    closing_balance_cents: Option<i64>,
+    currency: String,
+    raw_meta: String,
+    created_at: i64,
+    updated_at: i64,
+    transaction_count: i64,
+}
+
+#[derive(Debug, Deserialize)]
+struct TransactionRow {
+    id: String,
+    statement_id: String,
+    booking_date: Option<String>,
+    value_date: Option<String>,
+    amount_cents: i64,
+    currency: String,
+    payee: Option<String>,
+    description: Option<String>,
+    reference: Option<String>,
+    balance_after_cents: Option<i64>,
+    category: String,
+    is_subscription: i64,
+    raw: String,
+    created_at: i64,
+    updated_at: i64,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+struct MonthSpendRow {
+    month: String,
+    spend_cents: i64,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+struct CategorySpendRow {
+    category: String,
+    spend_cents: i64,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+struct MonthCategorySpendRow {
+    month: String,
+    category: String,
+    spend_cents: i64,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+struct BalanceRow {
+    month: String,
+    balance_cents: i64,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+struct SubscriptionAggRow {
+    payee: String,
+    typical_amount_cents: i64,
+    last_booking_date: Option<String>,
+    charge_count: i64,
+}
+
+fn db(env: &Env) -> Result<D1Database> {
+    env.d1(BINDING)
+}
+
+fn now_secs() -> i64 {
+    js_sys::Date::now() as i64 / 1000
+}
+
+fn new_id(prefix: &str) -> String {
+    let mut bytes = [0u8; 10];
+    let _ = getrandom::getrandom(&mut bytes);
+    let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+    format!("{prefix}_{hex}")
+}
+
+fn require_admin(env: &Env, req: &Request) -> std::result::Result<(), (u16, String)> {
+    let authorization = req.headers().get("Authorization").ok().flatten();
+    auth::validate_session_token(env, authorization.as_deref()).map_err(|e| (401, e))
+}
+
+fn json_err(status: u16, error: impl Into<String>) -> Result<Response> {
+    crate::json_response(
+        status,
+        &ErrorResponse {
+            error: error.into(),
+        },
+    )
+}
+
+fn parse_json_value(raw: &str) -> Value {
+    serde_json::from_str(raw).unwrap_or_else(|_| json!({}))
+}
+
+fn statement_from_count_row(row: StatementCountRow) -> StatementOut {
+    StatementOut {
+        id: row.id,
+        r2_key: row.r2_key,
+        filename: row.filename,
+        content_sha256: row.content_sha256,
+        account_iban: row.account_iban,
+        account_number: row.account_number,
+        period_start: row.period_start,
+        period_end: row.period_end,
+        opening_balance_cents: row.opening_balance_cents,
+        closing_balance_cents: row.closing_balance_cents,
+        currency: row.currency,
+        raw_meta: parse_json_value(&row.raw_meta),
+        transaction_count: row.transaction_count,
+        created_at: row.created_at,
+        updated_at: row.updated_at,
+    }
+}
+
+fn transaction_from_row(row: TransactionRow) -> TransactionOut {
+    TransactionOut {
+        id: row.id,
+        statement_id: row.statement_id,
+        booking_date: row.booking_date,
+        value_date: row.value_date,
+        amount_cents: row.amount_cents,
+        currency: row.currency,
+        payee: row.payee,
+        description: row.description,
+        reference: row.reference,
+        balance_after_cents: row.balance_after_cents,
+        category: row.category,
+        is_subscription: row.is_subscription != 0,
+        raw: parse_json_value(&row.raw),
+        created_at: row.created_at,
+        updated_at: row.updated_at,
+    }
+}
+
+fn finance_prefix(env: &Env) -> String {
+    env.var("R2_FINANCE_PREFIX")
+        .map(|v| v.to_string())
+        .unwrap_or_else(|_| DEFAULT_FINANCE_PREFIX.to_string())
+}
+
+fn normalize_r2_key(key: &str, prefix: &str) -> Option<String> {
+    let trimmed = key.trim().trim_start_matches('/');
+    if trimmed.is_empty() || trimmed.contains("..") {
+        return None;
+    }
+    if trimmed.starts_with(prefix) {
+        Some(trimmed.to_string())
+    } else {
+        Some(format!("{prefix}{trimmed}"))
+    }
+}
+
+pub async fn handle(req: Request, env: Env, path: &str, method: Method) -> Result<Response> {
+    let path = path.trim_end_matches('/');
+
+    if let Err((code, err)) = require_admin(&env, &req) {
+        return json_err(code, err);
+    }
+
+    if path == "/finance/write" && method == Method::Post {
+        let prefix = finance_prefix(&env);
+        return match credentials::issue_r2_temp_credentials_for_prefix(
+            &env,
+            "object-read-write",
+            &prefix,
+        )
+        .await
+        {
+            Ok(creds) => crate::json_response(200, &creds),
+            Err(err) => {
+                console_error!("failed to mint finance R2 write credentials: {err}");
+                json_err(500, err)
+            }
+        };
+    }
+
+    if path == "/finance/import" && method == Method::Post {
+        return import_statement(req, &env).await;
+    }
+
+    if path == "/finance/overview" && method == Method::Get {
+        return overview(&env).await;
+    }
+
+    if path == "/finance/statements" && method == Method::Get {
+        return list_statements(&env).await;
+    }
+
+    if path == "/finance/transactions" && method == Method::Get {
+        return list_transactions(&req, &env).await;
+    }
+
+    if let Some(rest) = path.strip_prefix("/finance/transactions/") {
+        if !rest.is_empty() && !rest.contains('/') && method == Method::Patch {
+            return patch_transaction(req, &env, rest).await;
+        }
+    }
+
+    json_err(404, format!("not found: {method:?} {path}"))
+}
+
+async fn import_statement(mut req: Request, env: &Env) -> Result<Response> {
+    let body: ImportRequest = match req.json().await {
+        Ok(body) => body,
+        Err(_) => return json_err(400, "invalid JSON body"),
+    };
+
+    if body.filename.trim().is_empty() {
+        return json_err(400, "filename required");
+    }
+    if body.content_sha256.trim().is_empty() {
+        return json_err(400, "content_sha256 required");
+    }
+    if body.transactions.len() > 5_000 {
+        return json_err(400, "at most 5000 transactions per import");
+    }
+
+    let prefix = finance_prefix(env);
+    let Some(r2_key) = normalize_r2_key(&body.r2_key, &prefix) else {
+        return json_err(400, "invalid r2_key");
+    };
+
+    let database = db(env)?;
+    let now = now_secs();
+
+    // Deduplicate by content hash.
+    if let Ok(existing) = database
+        .prepare(
+            "SELECT id, r2_key, filename, content_sha256, account_iban, account_number,
+                    period_start, period_end, opening_balance_cents, closing_balance_cents,
+                    currency, raw_meta, created_at, updated_at
+             FROM finance_statements WHERE content_sha256 = ? LIMIT 1",
+        )
+        .bind(&[JsValue::from_str(body.content_sha256.trim())])?
+        .first::<StatementRow>(None)
+        .await
+    {
+        if let Some(row) = existing {
+            let count = database
+                .prepare("SELECT COUNT(*) as c FROM finance_transactions WHERE statement_id = ?")
+                .bind(&[JsValue::from_str(&row.id)])?
+                .first::<CountRow>(None)
+                .await?
+                .map(|r| r.c)
+                .unwrap_or(0);
+            let out = StatementOut {
+                id: row.id,
+                r2_key: row.r2_key,
+                filename: row.filename,
+                content_sha256: row.content_sha256,
+                account_iban: row.account_iban,
+                account_number: row.account_number,
+                period_start: row.period_start,
+                period_end: row.period_end,
+                opening_balance_cents: row.opening_balance_cents,
+                closing_balance_cents: row.closing_balance_cents,
+                currency: row.currency,
+                raw_meta: parse_json_value(&row.raw_meta),
+                transaction_count: count,
+                created_at: row.created_at,
+                updated_at: row.updated_at,
+            };
+            return crate::json_response(
+                200,
+                &json!({
+                    "duplicated": true,
+                    "statement": out,
+                }),
+            );
+        }
+    }
+
+    let statement_id = new_id("fst");
+    let raw_meta = serde_json::to_string(&body.raw_meta).unwrap_or_else(|_| "{}".into());
+    let currency = if body.currency.trim().is_empty() {
+        "EUR".to_string()
+    } else {
+        body.currency.trim().to_uppercase()
+    };
+
+    database
+        .prepare(
+            "INSERT INTO finance_statements (
+                id, r2_key, filename, content_sha256, account_iban, account_number,
+                period_start, period_end, opening_balance_cents, closing_balance_cents,
+                currency, raw_meta, created_at, updated_at
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(&[
+            JsValue::from_str(&statement_id),
+            JsValue::from_str(&r2_key),
+            JsValue::from_str(body.filename.trim()),
+            JsValue::from_str(body.content_sha256.trim()),
+            opt_str(body.account_iban.as_deref()),
+            opt_str(body.account_number.as_deref()),
+            opt_str(body.period_start.as_deref()),
+            opt_str(body.period_end.as_deref()),
+            opt_i64(body.opening_balance_cents),
+            opt_i64(body.closing_balance_cents),
+            JsValue::from_str(&currency),
+            JsValue::from_str(&raw_meta),
+            JsValue::from_f64(now as f64),
+            JsValue::from_f64(now as f64),
+        ])?
+        .run()
+        .await?;
+
+    // Insert transactions in batches to stay under D1 subrequest limits.
+    const BATCH: usize = 40;
+    for chunk in body.transactions.chunks(BATCH) {
+        let mut statements = Vec::with_capacity(chunk.len());
+        for txn in chunk {
+            let txn_id = new_id("ftx");
+            let cat = normalize_category(&txn.category);
+            let raw = serde_json::to_string(&txn.raw).unwrap_or_else(|_| "{}".into());
+            let txn_currency = if txn.currency.trim().is_empty() {
+                currency.clone()
+            } else {
+                txn.currency.trim().to_uppercase()
+            };
+            let stmt = database
+                .prepare(
+                    "INSERT INTO finance_transactions (
+                        id, statement_id, booking_date, value_date, amount_cents, currency,
+                        payee, description, reference, balance_after_cents, category,
+                        is_subscription, raw, created_at, updated_at
+                     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                )
+                .bind(&[
+                    JsValue::from_str(&txn_id),
+                    JsValue::from_str(&statement_id),
+                    opt_str(txn.booking_date.as_deref()),
+                    opt_str(txn.value_date.as_deref()),
+                    JsValue::from_f64(txn.amount_cents as f64),
+                    JsValue::from_str(&txn_currency),
+                    opt_str(txn.payee.as_deref()),
+                    opt_str(txn.description.as_deref()),
+                    opt_str(txn.reference.as_deref()),
+                    opt_i64(txn.balance_after_cents),
+                    JsValue::from_str(&cat),
+                    JsValue::from_f64(if txn.is_subscription { 1.0 } else { 0.0 }),
+                    JsValue::from_str(&raw),
+                    JsValue::from_f64(now as f64),
+                    JsValue::from_f64(now as f64),
+                ])?;
+            statements.push(stmt);
+        }
+        database.batch(statements).await?;
+    }
+
+    let out = StatementOut {
+        id: statement_id,
+        r2_key,
+        filename: body.filename.trim().to_string(),
+        content_sha256: body.content_sha256.trim().to_string(),
+        account_iban: body.account_iban,
+        account_number: body.account_number,
+        period_start: body.period_start,
+        period_end: body.period_end,
+        opening_balance_cents: body.opening_balance_cents,
+        closing_balance_cents: body.closing_balance_cents,
+        currency,
+        raw_meta: body.raw_meta,
+        transaction_count: body.transactions.len() as i64,
+        created_at: now,
+        updated_at: now,
+    };
+
+    crate::json_response(
+        201,
+        &json!({
+            "duplicated": false,
+            "statement": out,
+        }),
+    )
+}
+
+#[derive(Debug, Deserialize)]
+struct CountRow {
+    c: i64,
+}
+
+fn opt_str(value: Option<&str>) -> JsValue {
+    match value.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(s) => JsValue::from_str(s),
+        None => JsValue::NULL,
+    }
+}
+
+fn opt_i64(value: Option<i64>) -> JsValue {
+    match value {
+        Some(v) => JsValue::from_f64(v as f64),
+        None => JsValue::NULL,
+    }
+}
+
+fn normalize_category(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "travel" => "Travel".into(),
+        "groceries" | "grocery" => "Groceries".into(),
+        "rent" => "Rent".into(),
+        "electricity" | "power" | "utilities" => "Electricity".into(),
+        "other" | "" => "Other".into(),
+        _ => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                "Other".into()
+            } else {
+                trimmed.to_string()
+            }
+        }
+    }
+}
+
+async fn list_statements(env: &Env) -> Result<Response> {
+    let database = db(env)?;
+    let rows = database
+        .prepare(
+            "SELECT s.id, s.r2_key, s.filename, s.content_sha256, s.account_iban, s.account_number,
+                    s.period_start, s.period_end, s.opening_balance_cents, s.closing_balance_cents,
+                    s.currency, s.raw_meta, s.created_at, s.updated_at,
+                    COALESCE(COUNT(t.id), 0) AS transaction_count
+             FROM finance_statements s
+             LEFT JOIN finance_transactions t ON t.statement_id = s.id
+             GROUP BY s.id
+             ORDER BY COALESCE(s.period_end, s.period_start, '') DESC, s.created_at DESC",
+        )
+        .all()
+        .await?
+        .results::<StatementCountRow>()?;
+
+    let statements: Vec<StatementOut> = rows.into_iter().map(statement_from_count_row).collect();
+    crate::json_response(200, &json!({ "statements": statements }))
+}
+
+async fn list_transactions(req: &Request, env: &Env) -> Result<Response> {
+    let url = req.url()?;
+    let month = url
+        .query_pairs()
+        .find(|(k, _)| k == "month")
+        .map(|(_, v)| v.to_string())
+        .filter(|s| !s.is_empty());
+    let category = url
+        .query_pairs()
+        .find(|(k, _)| k == "category")
+        .map(|(_, v)| v.to_string())
+        .filter(|s| !s.is_empty());
+    let subscription_only = url
+        .query_pairs()
+        .find(|(k, _)| k == "subscription")
+        .map(|(_, v)| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false);
+    let limit = url
+        .query_pairs()
+        .find(|(k, _)| k == "limit")
+        .and_then(|(_, v)| v.parse::<i64>().ok())
+        .unwrap_or(500)
+        .clamp(1, 2000);
+
+    let mut sql = String::from(
+        "SELECT id, statement_id, booking_date, value_date, amount_cents, currency,
+                payee, description, reference, balance_after_cents, category,
+                is_subscription, raw, created_at, updated_at
+         FROM finance_transactions WHERE 1=1",
+    );
+    let mut binds: Vec<JsValue> = Vec::new();
+
+    if let Some(m) = month.as_deref() {
+        sql.push_str(" AND substr(COALESCE(booking_date, value_date, ''), 1, 7) = ?");
+        binds.push(JsValue::from_str(m));
+    }
+    if let Some(c) = category.as_deref() {
+        sql.push_str(" AND category = ?");
+        binds.push(JsValue::from_str(&normalize_category(c)));
+    }
+    if subscription_only {
+        sql.push_str(" AND is_subscription = 1");
+    }
+    sql.push_str(" ORDER BY COALESCE(booking_date, value_date, '') DESC, created_at DESC LIMIT ?");
+    binds.push(JsValue::from_f64(limit as f64));
+
+    let database = db(env)?;
+    let rows = database
+        .prepare(&sql)
+        .bind(&binds)?
+        .all()
+        .await?
+        .results::<TransactionRow>()?;
+
+    let transactions: Vec<TransactionOut> = rows.into_iter().map(transaction_from_row).collect();
+    crate::json_response(200, &json!({ "transactions": transactions }))
+}
+
+async fn patch_transaction(mut req: Request, env: &Env, id: &str) -> Result<Response> {
+    let body: PatchTransactionRequest = match req.json().await {
+        Ok(body) => body,
+        Err(_) => return json_err(400, "invalid JSON body"),
+    };
+
+    if body.category.is_none() && body.is_subscription.is_none() {
+        return json_err(400, "category or is_subscription required");
+    }
+
+    let database = db(env)?;
+    let existing = database
+        .prepare(
+            "SELECT id, statement_id, booking_date, value_date, amount_cents, currency,
+                    payee, description, reference, balance_after_cents, category,
+                    is_subscription, raw, created_at, updated_at
+             FROM finance_transactions WHERE id = ? LIMIT 1",
+        )
+        .bind(&[JsValue::from_str(id)])?
+        .first::<TransactionRow>(None)
+        .await?;
+
+    let Some(row) = existing else {
+        return json_err(404, "transaction not found");
+    };
+
+    let category = body
+        .category
+        .as_deref()
+        .map(normalize_category)
+        .unwrap_or(row.category.clone());
+    let is_subscription = body
+        .is_subscription
+        .map(|v| if v { 1_i64 } else { 0 })
+        .unwrap_or(row.is_subscription);
+    let now = now_secs();
+
+    database
+        .prepare(
+            "UPDATE finance_transactions
+             SET category = ?, is_subscription = ?, updated_at = ?
+             WHERE id = ?",
+        )
+        .bind(&[
+            JsValue::from_str(&category),
+            JsValue::from_f64(is_subscription as f64),
+            JsValue::from_f64(now as f64),
+            JsValue::from_str(id),
+        ])?
+        .run()
+        .await?;
+
+    let updated = TransactionOut {
+        id: row.id,
+        statement_id: row.statement_id,
+        booking_date: row.booking_date,
+        value_date: row.value_date,
+        amount_cents: row.amount_cents,
+        currency: row.currency,
+        payee: row.payee,
+        description: row.description,
+        reference: row.reference,
+        balance_after_cents: row.balance_after_cents,
+        category,
+        is_subscription: is_subscription != 0,
+        raw: parse_json_value(&row.raw),
+        created_at: row.created_at,
+        updated_at: now,
+    };
+
+    crate::json_response(200, &json!({ "transaction": updated }))
+}
+
+async fn overview(env: &Env) -> Result<Response> {
+    let database = db(env)?;
+
+    let monthly_spend = database
+        .prepare(
+            "SELECT substr(COALESCE(booking_date, value_date, ''), 1, 7) AS month,
+                    SUM(CASE WHEN amount_cents < 0 THEN -amount_cents ELSE 0 END) AS spend_cents
+             FROM finance_transactions
+             WHERE COALESCE(booking_date, value_date, '') != ''
+             GROUP BY month
+             ORDER BY month ASC",
+        )
+        .all()
+        .await?
+        .results::<MonthSpendRow>()?;
+
+    let category_totals = database
+        .prepare(
+            "SELECT category,
+                    SUM(CASE WHEN amount_cents < 0 THEN -amount_cents ELSE 0 END) AS spend_cents
+             FROM finance_transactions
+             GROUP BY category
+             ORDER BY spend_cents DESC",
+        )
+        .all()
+        .await?
+        .results::<CategorySpendRow>()?;
+
+    let category_by_month = database
+        .prepare(
+            "SELECT substr(COALESCE(booking_date, value_date, ''), 1, 7) AS month,
+                    category,
+                    SUM(CASE WHEN amount_cents < 0 THEN -amount_cents ELSE 0 END) AS spend_cents
+             FROM finance_transactions
+             WHERE COALESCE(booking_date, value_date, '') != ''
+             GROUP BY month, category
+             ORDER BY month ASC, category ASC",
+        )
+        .all()
+        .await?
+        .results::<MonthCategorySpendRow>()?;
+
+    // Prefer statement closing balances; fall back to last txn balance in month.
+    let mut monthly_balances = database
+        .prepare(
+            "SELECT substr(COALESCE(period_end, period_start, ''), 1, 7) AS month,
+                    closing_balance_cents AS balance_cents
+             FROM finance_statements
+             WHERE closing_balance_cents IS NOT NULL
+               AND COALESCE(period_end, period_start, '') != ''
+             ORDER BY month ASC",
+        )
+        .all()
+        .await?
+        .results::<BalanceRow>()?;
+
+    if monthly_balances.is_empty() {
+        monthly_balances = database
+            .prepare(
+                "SELECT month, balance_cents FROM (
+                    SELECT substr(COALESCE(booking_date, value_date, ''), 1, 7) AS month,
+                           balance_after_cents AS balance_cents,
+                           ROW_NUMBER() OVER (
+                             PARTITION BY substr(COALESCE(booking_date, value_date, ''), 1, 7)
+                             ORDER BY COALESCE(booking_date, value_date, '') DESC, created_at DESC
+                           ) AS rn
+                    FROM finance_transactions
+                    WHERE balance_after_cents IS NOT NULL
+                      AND COALESCE(booking_date, value_date, '') != ''
+                 ) WHERE rn = 1
+                 ORDER BY month ASC",
+            )
+            .all()
+            .await?
+            .results::<BalanceRow>()
+            .unwrap_or_default();
+    }
+
+    let subscriptions = database
+        .prepare(
+            "SELECT COALESCE(NULLIF(TRIM(payee), ''), '(unknown)') AS payee,
+                    CAST(ROUND(AVG(ABS(amount_cents))) AS INTEGER) AS typical_amount_cents,
+                    MAX(COALESCE(booking_date, value_date)) AS last_booking_date,
+                    COUNT(*) AS charge_count
+             FROM finance_transactions
+             WHERE is_subscription = 1 AND amount_cents < 0
+             GROUP BY COALESCE(NULLIF(TRIM(payee), ''), '(unknown)')
+             ORDER BY typical_amount_cents DESC, payee ASC",
+        )
+        .all()
+        .await?
+        .results::<SubscriptionAggRow>()?;
+
+    let statement_count = database
+        .prepare("SELECT COUNT(*) as c FROM finance_statements")
+        .first::<CountRow>(None)
+        .await?
+        .map(|r| r.c)
+        .unwrap_or(0);
+    let transaction_count = database
+        .prepare("SELECT COUNT(*) as c FROM finance_transactions")
+        .first::<CountRow>(None)
+        .await?
+        .map(|r| r.c)
+        .unwrap_or(0);
+
+    crate::json_response(
+        200,
+        &json!({
+            "statement_count": statement_count,
+            "transaction_count": transaction_count,
+            "monthly_spend": monthly_spend,
+            "category_totals": category_totals,
+            "category_by_month": category_by_month,
+            "monthly_balances": monthly_balances,
+            "subscriptions": subscriptions,
+        }),
+    )
+}
