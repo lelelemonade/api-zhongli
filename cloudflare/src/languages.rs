@@ -3211,3 +3211,628 @@ async fn propose_word(mut req: Request, env: &Env) -> Result<Response> {
         }),
     )
 }
+
+/// Cloudflare cron: fix one unfixed word per invocation (`* * * * *`).
+pub async fn run_scheduled_word_fix(env: &Env) -> Result<()> {
+    match fix_next_unfixed_word(env).await {
+        Ok(summary) => {
+            console_log!("word_fix_cron: {}", summary);
+            Ok(())
+        }
+        Err(err) => {
+            console_error!("word_fix_cron failed: {err}");
+            Err(err)
+        }
+    }
+}
+
+async fn fix_next_unfixed_word(env: &Env) -> Result<String> {
+    let database = db(env)?;
+    let row = database
+        .prepare(&format!(
+            "{WORD_SELECT} WHERE fixed = 0 ORDER BY created_at ASC, id ASC LIMIT 1"
+        ))
+        .first::<WordRow>(None)
+        .await?;
+    let Some(row) = row else {
+        return Ok("idle: no unfixed words".into());
+    };
+
+    let word = word_out(&row);
+    let clean_lemma = word.lemma.replace('/', "").trim().to_string();
+    if clean_lemma.is_empty() {
+        mark_word_fixed(&database, &word.id).await?;
+        return Ok(format!("skipped empty lemma id={}", word.id));
+    }
+
+    let azure_from = match word.language.as_str() {
+        "de" | "en" | "ja" => word.language.as_str(),
+        _ => "de",
+    };
+    let encoded = urlencoding_encode(&clean_lemma);
+
+    // --- POS ---
+    let mut new_pos = word.pos.clone();
+    let mut pos_source = "kept";
+    if word.language == "de" {
+        if let Some(snippet) =
+            fetch_json_get(&format!("https://www.dwds.de/api/wb/snippet/?q={encoded}")).await
+        {
+            if let Some(arr) = snippet.as_array() {
+                if let Some(best) = arr.iter().find(|item| {
+                    item.get("lemma")
+                        .and_then(|v| v.as_str())
+                        .map(|s| !s.is_empty())
+                        .unwrap_or(false)
+                }) {
+                    if let Some(wortart) = best.get("wortart").and_then(|v| v.as_str()) {
+                        if let Some(mapped) = map_dwds_pos(wortart) {
+                            new_pos = mapped.to_string();
+                            pos_source = "dwds";
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let (wiki_defs, en_defs) = fetch_wiktionary_definition_bodies(&clean_lemma, &word.language).await;
+    if pos_source == "kept" {
+        if let Some(pos) = extract_wiki_pos(&wiki_defs, &word.language)
+            .or_else(|| extract_wiki_pos(&en_defs, &word.language))
+        {
+            new_pos = pos;
+            pos_source = "wiktionary";
+        }
+    }
+
+    // --- Chinese definitions ---
+    let mut zh_glosses: Vec<String> = Vec::new();
+    let mut zh_source = "none";
+    if let Some(lookups) = azure_dictionary_lookup(env, azure_from, "zh-Hans", &clean_lemma).await {
+        if pos_source == "kept" {
+            if let Some((_, _, Some(tag))) = lookups.first() {
+                let mapped = map_azure_pos(tag);
+                if mapped != "other" {
+                    new_pos = mapped.to_string();
+                    pos_source = "azure_dictionary";
+                }
+            }
+        }
+        zh_glosses = lookups
+            .into_iter()
+            .take(5)
+            .map(|(t, _, _)| t)
+            .filter(|t| !t.is_empty())
+            .collect();
+        if !zh_glosses.is_empty() {
+            zh_source = "azure_dictionary";
+        }
+    }
+    if zh_glosses.is_empty() {
+        let en_glosses = extract_wiki_english_glosses(&en_defs, &word.language);
+        for gloss in en_glosses.into_iter().take(4) {
+            if let Some(zh) = azure_translate_one(env, "en", "zh-Hans", &gloss).await {
+                if !zh.is_empty() && !zh_glosses.iter().any(|g| g == &zh) {
+                    zh_glosses.push(zh);
+                }
+            }
+        }
+        if !zh_glosses.is_empty() {
+            zh_source = "wiktionary_en+azure";
+        }
+    }
+    if zh_glosses.is_empty() {
+        if let Some(zh) = azure_translate_one(env, azure_from, "zh-Hans", &clean_lemma).await {
+            zh_glosses.push(zh);
+            zh_source = "azure_translator";
+        }
+    }
+    if zh_glosses.is_empty() {
+        zh_glosses = word.explanations_zh.clone();
+        if !zh_glosses.is_empty() {
+            zh_source = "kept";
+        }
+    }
+
+    // --- Examples (lemma language + Chinese) ---
+    let mut examples = extract_wiki_examples(&wiki_defs, &word.language);
+    if examples.is_empty() {
+        examples = extract_wiki_examples(&en_defs, &word.language);
+    }
+    examples.truncate(6);
+    let mut sense_examples: Vec<SenseExampleIn> = Vec::new();
+    for (sentence, maybe_tr) in examples {
+        let sentence = strip_tags(&sentence)
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        if sentence.is_empty() {
+            continue;
+        }
+        let translation_zh = if let Some(tr) = maybe_tr {
+            let plain = strip_tags(&tr)
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ");
+            if looks_like_chinese(&plain) {
+                Some(plain)
+            } else if let Some(zh) = azure_translate_one(env, azure_from, "zh-Hans", &sentence).await
+            {
+                Some(zh)
+            } else {
+                Some(plain)
+            }
+        } else {
+            azure_translate_one(env, azure_from, "zh-Hans", &sentence).await
+        };
+        sense_examples.push(SenseExampleIn {
+            sentence,
+            translation_zh,
+        });
+    }
+
+    // Build senses: one Chinese definition each; attach examples to the first sense.
+    let mut senses: Vec<SenseIn> = zh_glosses
+        .iter()
+        .map(|g| SenseIn {
+            glosses_zh: vec![g.clone()],
+            notes: None,
+            examples: None,
+        })
+        .collect();
+    if senses.is_empty() && !sense_examples.is_empty() {
+        senses.push(SenseIn {
+            glosses_zh: vec![],
+            notes: None,
+            examples: None,
+        });
+    }
+    if let Some(first) = senses.first_mut() {
+        if !sense_examples.is_empty() {
+            first.examples = Some(sense_examples);
+        }
+    }
+
+    if !senses.is_empty() {
+        replace_word_senses(&database, &word.id, &senses).await?;
+    }
+
+    // Persist POS when changed.
+    if new_pos != word.pos {
+        let now = now_secs();
+        database
+            .prepare("UPDATE words SET pos = ?, updated_at = ? WHERE id = ?")
+            .bind(&[
+                JsValue::from_str(&new_pos),
+                JsValue::from_f64(now as f64),
+                JsValue::from_str(&word.id),
+            ])?
+            .run()
+            .await?;
+    }
+
+    // DE noun grammar into metadata when useful.
+    let mut meta = word.metadata.clone();
+    if word.language == "de" && new_pos == "noun" {
+        let (gender, plural) = fetch_de_wiktionary_grammar(&clean_lemma).await;
+        if let Some(g) = gender {
+            if let Some(obj) = meta.as_object_mut() {
+                obj.insert("gender".into(), json!(g));
+            }
+        }
+        if let Some(p) = plural {
+            if let Some(obj) = meta.as_object_mut() {
+                obj.insert("plural".into(), json!(p));
+            }
+        }
+        let meta_str = serde_json::to_string(&meta).unwrap_or_else(|_| "{}".into());
+        let now = now_secs();
+        database
+            .prepare("UPDATE words SET metadata = ?, updated_at = ? WHERE id = ?")
+            .bind(&[
+                JsValue::from_str(&meta_str),
+                JsValue::from_f64(now as f64),
+                JsValue::from_str(&word.id),
+            ])?
+            .run()
+            .await?;
+        let _ = seed_forms_from_metadata(&database, &word.id, &meta).await;
+    }
+
+    // --- Linked EN / JA: drop existing translation links to those langs, then recreate ---
+    clear_translation_links_to_langs(&database, &word.id, &["en", "ja"]).await?;
+
+    let mut linked_en: Option<String> = None;
+    if word.language != "en" {
+        if let Some(lookups) = azure_dictionary_lookup(env, azure_from, "en", &clean_lemma).await {
+            if let Some((en_lemma, _, _)) = lookups.into_iter().next() {
+                linked_en = Some(en_lemma);
+            }
+        }
+        if linked_en.is_none() {
+            linked_en = wiktionary_en_search_candidate(&clean_lemma, &word.lemma).await;
+        }
+        if let Some(en_lemma) = linked_en.clone() {
+            let _ = ensure_translation_link_word(
+                &database,
+                &word.id,
+                "en",
+                &en_lemma,
+                &new_pos,
+                &zh_glosses,
+            )
+            .await;
+        }
+    }
+
+    if word.language != "ja" {
+        let (lookup_from, lookup_text) = if word.language == "en" {
+            ("en", clean_lemma.clone())
+        } else if let Some(en) = linked_en.clone() {
+            ("en", en)
+        } else {
+            (azure_from, clean_lemma.clone())
+        };
+        if let Some(lookups) = azure_dictionary_lookup(env, lookup_from, "ja", &lookup_text).await {
+            if let Some((ja_lemma, _, _)) = lookups.into_iter().next() {
+                let mut zh_for_ja = zh_glosses.clone();
+                if zh_for_ja.is_empty() {
+                    if let Some(t) = azure_translate_one(env, "ja", "zh-Hans", &ja_lemma).await {
+                        zh_for_ja = vec![t];
+                    }
+                }
+                let _ = ensure_translation_link_word(
+                    &database,
+                    &word.id,
+                    "ja",
+                    &ja_lemma,
+                    &new_pos,
+                    &zh_for_ja,
+                )
+                .await;
+            }
+        }
+    }
+
+    mark_word_fixed(&database, &word.id).await?;
+
+    Ok(format!(
+        "fixed id={} lemma={} pos={}->{} ({}) zh={} ({}) examples={}",
+        word.id,
+        word.lemma,
+        word.pos,
+        new_pos,
+        pos_source,
+        zh_glosses.len(),
+        zh_source,
+        senses
+            .first()
+            .and_then(|s| s.examples.as_ref())
+            .map(|e| e.len())
+            .unwrap_or(0)
+    ))
+}
+
+async fn mark_word_fixed(database: &D1Database, word_id: &str) -> Result<()> {
+    let now = now_secs();
+    database
+        .prepare("UPDATE words SET fixed = 1, updated_at = ? WHERE id = ?")
+        .bind(&[
+            JsValue::from_f64(now as f64),
+            JsValue::from_str(word_id),
+        ])?
+        .run()
+        .await?;
+    Ok(())
+}
+
+async fn fetch_wiktionary_definition_bodies(lemma: &str, lang: &str) -> (Value, Value) {
+    let encoded = urlencoding_encode(lemma);
+    let wiki_lang = match lang {
+        "de" => "de",
+        "en" => "en",
+        "ja" => "ja",
+        _ => "en",
+    };
+    let def_url =
+        format!("https://{wiki_lang}.wiktionary.org/api/rest_v1/page/definition/{encoded}");
+    let en_def_url = format!("https://en.wiktionary.org/api/rest_v1/page/definition/{encoded}");
+
+    let mut definitions = Value::Null;
+    if let Ok(mut resp) = fetch_wiktionary(&def_url).await {
+        if resp.status_code() >= 200 && resp.status_code() < 300 {
+            if let Ok(body) = resp.json::<Value>().await {
+                definitions = body;
+            }
+        }
+    }
+    let mut en_definitions = Value::Null;
+    if wiki_lang != "en" {
+        if let Ok(mut resp) = fetch_wiktionary(&en_def_url).await {
+            if resp.status_code() >= 200 && resp.status_code() < 300 {
+                if let Ok(body) = resp.json::<Value>().await {
+                    en_definitions = body;
+                }
+            }
+        }
+    } else {
+        en_definitions = definitions.clone();
+    }
+    (definitions, en_definitions)
+}
+
+fn map_wiktionary_pos(raw: &str) -> Option<&'static str> {
+    let t = raw.trim().to_ascii_lowercase();
+    if t.contains("adverb") {
+        Some("adverb")
+    } else if t.contains("verb") {
+        Some("verb")
+    } else if t.contains("noun") || t.contains("substantiv") {
+        Some("noun")
+    } else if t.contains("adjective") || t.contains("adjektiv") {
+        Some("adjective")
+    } else {
+        None
+    }
+}
+
+fn wiki_key_matches(key: &str, word_lang: &str) -> bool {
+    let k = key.trim().to_ascii_lowercase();
+    match word_lang {
+        "de" => k == "de" || k.starts_with("german") || k.starts_with("deutsch"),
+        "en" => k == "en" || k.starts_with("english"),
+        "ja" => k == "ja" || k.starts_with("japanese") || k.contains("日本語"),
+        _ => false,
+    }
+}
+
+fn section_matches_language(section: &Value, word_lang: &str, map_key: &str) -> bool {
+    if wiki_key_matches(map_key, word_lang) {
+        return true;
+    }
+    let Some(lang) = section.get("language").and_then(|v| v.as_str()) else {
+        return false;
+    };
+    wiki_key_matches(lang, word_lang)
+}
+
+fn extract_wiki_pos(definitions: &Value, word_lang: &str) -> Option<String> {
+    let root = definitions.as_object()?;
+    for (key, sections) in root {
+        let Some(arr) = sections.as_array() else {
+            continue;
+        };
+        for section in arr {
+            if !section_matches_language(section, word_lang, key) {
+                continue;
+            }
+            if let Some(pos) = section
+                .get("partOfSpeech")
+                .and_then(|v| v.as_str())
+                .and_then(map_wiktionary_pos)
+            {
+                return Some(pos.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn extract_wiki_english_glosses(definitions: &Value, word_lang: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let Some(root) = definitions.as_object() else {
+        return out;
+    };
+    for (key, sections) in root {
+        let Some(arr) = sections.as_array() else {
+            continue;
+        };
+        for section in arr {
+            if !section_matches_language(section, word_lang, key) {
+                continue;
+            }
+            let Some(defs) = section.get("definitions").and_then(|v| v.as_array()) else {
+                continue;
+            };
+            for def in defs {
+                let Some(html) = def.get("definition").and_then(|v| v.as_str()) else {
+                    continue;
+                };
+                let plain = strip_tags(html)
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                if plain.is_empty() || looks_like_chinese(&plain) {
+                    continue;
+                }
+                // Prefer short gloss tokens when the definition is "even, actually, in fact".
+                for part in plain.split(&[';', ';', '('][..]) {
+                    let t = part.trim().trim_matches(|c: char| c == ')' || c == '.');
+                    if t.len() >= 2 && t.len() <= 48 && !out.iter().any(|x| x == t) {
+                        out.push(t.to_string());
+                    }
+                }
+                if out.len() >= 8 {
+                    return out;
+                }
+            }
+        }
+    }
+    out
+}
+
+fn extract_wiki_examples(definitions: &Value, word_lang: &str) -> Vec<(String, Option<String>)> {
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let Some(root) = definitions.as_object() else {
+        return out;
+    };
+    for (key, sections) in root {
+        let Some(arr) = sections.as_array() else {
+            continue;
+        };
+        for section in arr {
+            if !section_matches_language(section, word_lang, key) {
+                continue;
+            }
+            let Some(defs) = section.get("definitions").and_then(|v| v.as_array()) else {
+                continue;
+            };
+            for def in defs {
+                if let Some(parsed) = def.get("parsedExamples").and_then(|v| v.as_array()) {
+                    for item in parsed {
+                        let Some(ex) = item.get("example").and_then(|v| v.as_str()) else {
+                            continue;
+                        };
+                        let dedupe = strip_tags(ex).to_ascii_lowercase();
+                        if dedupe.is_empty() || !seen.insert(dedupe) {
+                            continue;
+                        }
+                        let tr = item
+                            .get("translation")
+                            .and_then(|v| v.as_str())
+                            .map(str::to_string);
+                        out.push((ex.to_string(), tr));
+                    }
+                }
+                if let Some(examples) = def.get("examples").and_then(|v| v.as_array()) {
+                    for item in examples {
+                        if let Some(ex) = item.as_str() {
+                            let dedupe = strip_tags(ex).to_ascii_lowercase();
+                            if dedupe.is_empty() || !seen.insert(dedupe) {
+                                continue;
+                            }
+                            out.push((ex.to_string(), None));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+fn looks_like_chinese(text: &str) -> bool {
+    let mut han = 0usize;
+    let mut letters = 0usize;
+    for c in text.chars() {
+        if ('\u{4e00}'..='\u{9fff}').contains(&c) {
+            han += 1;
+        } else if c.is_ascii_alphabetic() {
+            letters += 1;
+        }
+    }
+    han > 0 && han >= letters
+}
+
+async fn wiktionary_en_search_candidate(clean_lemma: &str, original_lemma: &str) -> Option<String> {
+    let encoded = urlencoding_encode(clean_lemma);
+    let search_url = format!(
+        "https://en.wiktionary.org/w/api.php?action=query&list=search&srsearch={encoded}&srlimit=6&format=json"
+    );
+    let body = fetch_json_get(&search_url).await?;
+    let arr = body.pointer("/query/search")?.as_array()?;
+    for item in arr {
+        let title = item.get("title")?.as_str()?;
+        if title.contains(':') {
+            continue;
+        }
+        if normalize_lemma_search(title) == normalize_lemma_search(original_lemma) {
+            continue;
+        }
+        return Some(title.to_string());
+    }
+    None
+}
+
+async fn clear_translation_links_to_langs(
+    database: &D1Database,
+    word_id: &str,
+    langs: &[&str],
+) -> Result<()> {
+    let links = load_links(database, word_id).await.unwrap_or_default();
+    for link in links {
+        if !langs.iter().any(|l| link.language == *l) {
+            continue;
+        }
+        // Outgoing: this word → link
+        database
+            .prepare(
+                "DELETE FROM word_links WHERE from_word_id = ? AND to_word_id = ? AND relation = 'translation'",
+            )
+            .bind(&[
+                JsValue::from_str(word_id),
+                JsValue::from_str(&link.id),
+            ])?
+            .run()
+            .await?;
+        // Incoming: link → this word
+        database
+            .prepare(
+                "DELETE FROM word_links WHERE from_word_id = ? AND to_word_id = ? AND relation = 'translation'",
+            )
+            .bind(&[
+                JsValue::from_str(&link.id),
+                JsValue::from_str(word_id),
+            ])?
+            .run()
+            .await?;
+    }
+    Ok(())
+}
+
+async fn ensure_translation_link_word(
+    database: &D1Database,
+    from_word_id: &str,
+    language: &str,
+    lemma: &str,
+    pos: &str,
+    explanations_zh: &[String],
+) -> Result<String> {
+    let lemma = lemma.trim();
+    if lemma.is_empty() {
+        return Ok(String::new());
+    }
+    let lemma_search = normalize_lemma_search(lemma);
+    let pos = normalize_pos(pos);
+    if let Some(existing) = find_word_by_lemma(database, language, &lemma_search).await? {
+        insert_link(database, from_word_id, &existing.id, "translation", None).await?;
+        return Ok(existing.id);
+    }
+
+    let id = new_id("w");
+    let now = now_secs();
+    let explanations = serde_json::to_string(explanations_zh).unwrap_or_else(|_| "[]".into());
+    database
+        .prepare(
+            "INSERT INTO words (id, language, lemma, lemma_search, pos, learned, explanations_zh, metadata, created_at, updated_at)
+             VALUES (?, ?, ?, ?, ?, 0, ?, '{}', ?, ?)",
+        )
+        .bind(&[
+            JsValue::from_str(&id),
+            JsValue::from_str(language),
+            JsValue::from_str(lemma),
+            JsValue::from_str(&lemma_search),
+            JsValue::from_str(&pos),
+            JsValue::from_str(&explanations),
+            JsValue::from_f64(now as f64),
+            JsValue::from_f64(now as f64),
+        ])?
+        .run()
+        .await?;
+    if !explanations_zh.is_empty() {
+        let _ = replace_word_senses(
+            database,
+            &id,
+            &[SenseIn {
+                glosses_zh: explanations_zh.to_vec(),
+                notes: None,
+                examples: None,
+            }],
+        )
+        .await;
+    }
+    insert_link(database, from_word_id, &id, "translation", None).await?;
+    Ok(id)
+}

@@ -38,6 +38,10 @@ migrations_dir = "cloudflare/migrations"
 [ai]
 binding = "AI"
 
+# Keep in sync with cloudflare/wrangler.toml — 1 unfixed word / minute.
+[triggers]
+crons = ["* * * * *"]
+
 [observability]
 enabled = false
 head_sampling_rate = 1

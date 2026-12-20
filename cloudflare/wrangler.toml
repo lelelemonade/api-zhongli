@@ -43,6 +43,10 @@ migrations_dir = "migrations"
 [ai]
 binding = "AI"
 
+# One unfixed word / minute — paced for Azure Translator F0 + Wiktionary politeness.
+[triggers]
+crons = ["* * * * *"]
+
 # ...
 [observability]
 enabled = false

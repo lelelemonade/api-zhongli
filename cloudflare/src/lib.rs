@@ -17,6 +17,14 @@ fn is_worker_read_credentials_path(path: &str) -> bool {
     is_credentials_path(path) || path == "/" || path.is_empty()
 }
 
+/// Every minute: enrich the next `fixed = 0` vocabulary word (Wiktionary + Azure).
+#[event(scheduled)]
+async fn scheduled(_event: ScheduledEvent, env: Env, _ctx: ScheduleContext) {
+    if let Err(err) = languages::run_scheduled_word_fix(&env).await {
+        console_error!("scheduled word fix: {err}");
+    }
+}
+
 #[event(fetch)]
 async fn fetch(mut req: Request, env: Env, _ctx: Context) -> Result<Response> {
     let method = req.method();

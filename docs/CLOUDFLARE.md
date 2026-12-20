@@ -34,6 +34,8 @@ Credentials come from the [R2 Temporary Credentials API](https://developers.clou
 
 **Languages D1:** binding `LanguagesDB` → database `zhongli-languages`. Apply migrations with `cd cloudflare && npx wrangler d1 migrations apply zhongli-languages --remote`. Stores lemmas, structured senses (glosses + examples), searchable alternate forms, grammar metadata, and translation links — definitions/audio are still proxied from Wiktionary. `words` is unique on `(language, lemma_search)` (migration `0009`). If `d1_migrations` is missing rows for schema that already exists, run `scripts/repair-d1-migration-history.sql` via `wrangler d1 execute … --file=…` before applying newer migrations.
 
+**Word-fix cron:** Cloudflare Cron Trigger `* * * * *` (every minute) runs `languages::run_scheduled_word_fix`. Each tick loads the next `words.fixed = 0` row (oldest `created_at`), rebuilds Chinese definitions + lemma-language examples into `word_senses` / `word_sense_examples`, corrects `pos`, refreshes EN/JA translation links (Azure Dictionary + Wiktionary), then sets `fixed = 1`. Cadence is 1 word/min to stay within Azure Translator F0 and Wiktionary politeness. Requires the same Azure Translator secrets as `/languages/translate`.
+
 The site talks to R2 with the S3-compatible API (`@aws-sdk/client-s3` in the browser). That SDK is a protocol client pointed at `*.r2.cloudflarestorage.com` — there is no Amazon AWS backend in this repo.
 
 ---
