@@ -47,6 +47,9 @@ pub struct WordOut {
     pub fixed: bool,
     pub created_at: i64,
     pub updated_at: i64,
+    /// When list search hit an alternate surface, the matching form (not the lemma).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub matched_form: Option<FormOut>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -247,6 +250,7 @@ fn word_out(row: &WordRow) -> WordOut {
         fixed: row.fixed != 0,
         created_at: row.created_at,
         updated_at: row.updated_at,
+        matched_form: None,
     }
 }
 
@@ -588,7 +592,10 @@ async fn list_words(req: &Request, env: &Env) -> Result<Response> {
     let database = db(env)?;
     let stmt = database.prepare(&sql).bind(&binds)?;
     let rows = stmt.all().await?.results::<WordRow>()?;
-    let words: Vec<WordOut> = rows.iter().map(word_out).collect();
+    let mut words: Vec<WordOut> = rows.iter().map(word_out).collect();
+    if !q.trim().is_empty() {
+        attach_matched_forms(&database, &mut words, &q).await?;
+    }
     let next_cursor = if words.len() as i64 == limit {
         rows.last().map(|r| match sort.as_str() {
             "newest" => format!("newest|{}|{}", r.created_at, r.id),
@@ -736,6 +743,262 @@ async fn load_forms(database: &D1Database, word_id: &str) -> Result<Vec<FormOut>
             sort_order: r.sort_order,
         })
         .collect())
+}
+
+/// When list `q` matches a form surface (not the lemma), attach that form for UI.
+async fn attach_matched_forms(
+    database: &D1Database,
+    words: &mut [WordOut],
+    q: &str,
+) -> Result<()> {
+    let needle = normalize_lemma_search(q);
+    if needle.is_empty() || words.is_empty() {
+        return Ok(());
+    }
+    let like = format!("%{needle}%");
+
+    #[derive(Deserialize)]
+    struct FormHit {
+        word_id: String,
+        id: String,
+        surface: String,
+        label: String,
+        sort_order: i64,
+    }
+
+    let mut by_word: std::collections::HashMap<String, FormOut> =
+        std::collections::HashMap::new();
+    for word in words.iter() {
+        if normalize_lemma_search(&word.lemma).contains(&needle) {
+            continue;
+        }
+        let rows = database
+            .prepare(
+                "SELECT word_id, id, surface, label, sort_order FROM word_forms
+                 WHERE word_id = ? AND surface_search LIKE ?
+                 ORDER BY sort_order ASC, id ASC LIMIT 1",
+            )
+            .bind(&[
+                JsValue::from_str(&word.id),
+                JsValue::from_str(&like),
+            ])?
+            .all()
+            .await?
+            .results::<FormHit>()?;
+        if let Some(hit) = rows.into_iter().next() {
+            by_word.insert(
+                hit.word_id,
+                FormOut {
+                    id: hit.id,
+                    surface: hit.surface,
+                    label: hit.label,
+                    sort_order: hit.sort_order,
+                },
+            );
+        }
+    }
+
+    for word in words.iter_mut() {
+        if let Some(form) = by_word.remove(&word.id) {
+            word.matched_form = Some(form);
+        }
+    }
+    Ok(())
+}
+
+async fn upsert_word_form(
+    database: &D1Database,
+    word_id: &str,
+    surface: &str,
+    label: &str,
+) -> Result<()> {
+    let surface = surface.trim();
+    if surface.is_empty() {
+        return Ok(());
+    }
+    let label = label.trim();
+    let mut forms: Vec<FormIn> = load_forms(database, word_id)
+        .await?
+        .into_iter()
+        .map(|f| FormIn {
+            surface: f.surface,
+            label: Some(f.label),
+        })
+        .collect();
+    let surface_search = normalize_lemma_search(surface);
+    if !forms.iter().any(|f| {
+        normalize_lemma_search(&f.surface) == surface_search
+            && f.label.as_deref().unwrap_or("").trim() == label
+    }) {
+        forms.insert(
+            0,
+            FormIn {
+                surface: surface.to_string(),
+                label: if label.is_empty() {
+                    None
+                } else {
+                    Some(label.to_string())
+                },
+            },
+        );
+    }
+    replace_word_forms(database, word_id, &forms).await
+}
+
+/// Merge `source_id` into `target_id`, keeping `form_surface` as a searchable form.
+async fn merge_word_into(
+    database: &D1Database,
+    source_id: &str,
+    target_id: &str,
+    form_surface: &str,
+    form_label: &str,
+) -> Result<()> {
+    if source_id == target_id {
+        return Ok(());
+    }
+
+    let source = database
+        .prepare(&format!("{WORD_SELECT} WHERE id = ?"))
+        .bind(&[JsValue::from_str(source_id)])?
+        .first::<WordRow>(None)
+        .await?;
+    let target = database
+        .prepare(&format!("{WORD_SELECT} WHERE id = ?"))
+        .bind(&[JsValue::from_str(target_id)])?
+        .first::<WordRow>(None)
+        .await?;
+    let (Some(source), Some(target)) = (source, target) else {
+        return Ok(());
+    };
+
+    let learned = if source.learned != 0 || target.learned != 0 {
+        1i64
+    } else {
+        0
+    };
+    let frequency_rank = match (source.frequency_rank, target.frequency_rank) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    };
+
+    let mut forms: Vec<FormIn> = load_forms(database, target_id)
+        .await?
+        .into_iter()
+        .map(|f| FormIn {
+            surface: f.surface,
+            label: Some(f.label),
+        })
+        .collect();
+    let push_form = |forms: &mut Vec<FormIn>, surface: &str, label: &str| {
+        let surface = surface.trim();
+        if surface.is_empty() {
+            return;
+        }
+        let label = label.trim();
+        let key = normalize_lemma_search(surface);
+        if forms.iter().any(|f| {
+            normalize_lemma_search(&f.surface) == key
+                && f.label.as_deref().unwrap_or("").trim() == label
+        }) {
+            return;
+        }
+        forms.push(FormIn {
+            surface: surface.to_string(),
+            label: if label.is_empty() {
+                None
+            } else {
+                Some(label.to_string())
+            },
+        });
+    };
+    push_form(&mut forms, form_surface, form_label);
+    for f in load_forms(database, source_id).await? {
+        push_form(&mut forms, &f.surface, &f.label);
+    }
+    // Prefer the newly discovered surface at the front.
+    if let Some(idx) = forms.iter().position(|f| {
+        normalize_lemma_search(&f.surface) == normalize_lemma_search(form_surface)
+            && f.label.as_deref().unwrap_or("").trim() == form_label.trim()
+    }) {
+        let item = forms.remove(idx);
+        forms.insert(0, item);
+    }
+    replace_word_forms(database, target_id, &forms).await?;
+
+    // Re-home translation links before deleting the source (CASCADE).
+    let links = load_links(database, source_id).await.unwrap_or_default();
+    for link in links {
+        if link.id == target_id {
+            continue;
+        }
+        let meta = if link.link_metadata.is_null() {
+            None
+        } else {
+            Some(link.link_metadata.clone())
+        };
+        insert_link(database, target_id, &link.id, "translation", meta.as_ref()).await?;
+    }
+
+    let now = now_secs();
+    database
+        .prepare(
+            "UPDATE words SET learned = ?, frequency_rank = ?, fixed = 0, updated_at = ? WHERE id = ?",
+        )
+        .bind(&[
+            JsValue::from_f64(learned as f64),
+            match frequency_rank {
+                Some(r) => JsValue::from_f64(r as f64),
+                None => JsValue::NULL,
+            },
+            JsValue::from_f64(now as f64),
+            JsValue::from_str(target_id),
+        ])?
+        .run()
+        .await?;
+
+    database
+        .prepare("DELETE FROM words WHERE id = ?")
+        .bind(&[JsValue::from_str(source_id)])?
+        .run()
+        .await?;
+    Ok(())
+}
+
+/// Rename lemma in place and keep the old surface as a form.
+async fn rename_word_lemma(
+    database: &D1Database,
+    word_id: &str,
+    new_lemma: &str,
+    old_surface: &str,
+    form_label: &str,
+) -> Result<()> {
+    let lemma = new_lemma.trim();
+    let lemma_search = normalize_lemma_search(lemma);
+    let now = now_secs();
+    database
+        .prepare(
+            "UPDATE words SET lemma = ?, lemma_search = ?, fixed = 0, updated_at = ? WHERE id = ?",
+        )
+        .bind(&[
+            JsValue::from_str(lemma),
+            JsValue::from_str(&lemma_search),
+            JsValue::from_f64(now as f64),
+            JsValue::from_str(word_id),
+        ])?
+        .run()
+        .await?;
+    upsert_word_form(database, word_id, old_surface, form_label).await
+}
+
+async fn load_word_out(database: &D1Database, id: &str) -> Result<Option<WordOut>> {
+    let row = database
+        .prepare(&format!("{WORD_SELECT} WHERE id = ?"))
+        .bind(&[JsValue::from_str(id)])?
+        .first::<WordRow>(None)
+        .await?;
+    Ok(row.as_ref().map(word_out))
 }
 
 fn flatten_glosses(senses: &[SenseIn]) -> String {
@@ -3212,18 +3475,134 @@ async fn propose_word(mut req: Request, env: &Env) -> Result<Response> {
     )
 }
 
-/// Cloudflare cron: fix one unfixed word per invocation (`* * * * *`).
+/// Cloudflare cron: fix up to 5 unfixed words per minute (`* * * * *`).
 pub async fn run_scheduled_word_fix(env: &Env) -> Result<()> {
-    match fix_next_unfixed_word(env).await {
-        Ok(summary) => {
-            console_log!("word_fix_cron: {}", summary);
-            Ok(())
-        }
-        Err(err) => {
-            console_error!("word_fix_cron failed: {err}");
-            Err(err)
+    const BATCH: usize = 5;
+    for i in 0..BATCH {
+        match fix_next_unfixed_word(env).await {
+            Ok(summary) => {
+                console_log!("word_fix_cron [{}/{}]: {}", i + 1, BATCH, summary);
+                if summary.starts_with("idle:") {
+                    break;
+                }
+            }
+            Err(err) => {
+                console_error!("word_fix_cron failed: {err}");
+                return Err(err);
+            }
         }
     }
+    Ok(())
+}
+
+struct FormOfHit {
+    lemma: String,
+    label: String,
+}
+
+fn percent_decode_basic(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hi = (bytes[i + 1] as char).to_digit(16);
+            let lo = (bytes[i + 2] as char).to_digit(16);
+            if let (Some(h), Some(l)) = (hi, lo) {
+                out.push((h * 16 + l) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn extract_form_of_lemma_from_html(html: &str) -> Option<String> {
+    let marker = "form-of-definition-link";
+    let idx = html.find(marker)?;
+    let rest = &html[idx..];
+    let href_marker = "href=\"/wiki/";
+    let h = rest.find(href_marker)?;
+    let start = h + href_marker.len();
+    let end = rest[start..].find('"').map(|n| start + n)?;
+    let mut title = rest[start..end].to_string();
+    if let Some((base, _)) = title.split_once('#') {
+        title = base.to_string();
+    }
+    title = percent_decode_basic(&title).replace('_', " ");
+    let title = title.trim().to_string();
+    if title.is_empty() || title.contains(':') {
+        return None;
+    }
+    Some(title)
+}
+
+/// Wiktionary "form of" definitions (e.g. pictured → picture).
+fn extract_wiki_form_of(definitions: &Value, word_lang: &str) -> Option<FormOfHit> {
+    let root = definitions.as_object()?;
+    for (key, sections) in root {
+        let Some(arr) = sections.as_array() else {
+            continue;
+        };
+        for section in arr {
+            if !section_matches_language(section, word_lang, key) {
+                continue;
+            }
+            let Some(defs) = section.get("definitions").and_then(|v| v.as_array()) else {
+                continue;
+            };
+            for def in defs {
+                let Some(html) = def.get("definition").and_then(|v| v.as_str()) else {
+                    continue;
+                };
+                if !html.contains("form-of-definition") {
+                    continue;
+                }
+                let Some(lemma) = extract_form_of_lemma_from_html(html) else {
+                    continue;
+                };
+                let label = strip_tags(html)
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                if label.is_empty() {
+                    continue;
+                }
+                return Some(FormOfHit { lemma, label });
+            }
+        }
+    }
+    None
+}
+
+async fn resolve_canonical_lemma(
+    language: &str,
+    lemma: &str,
+    wiki_defs: &Value,
+    en_defs: &Value,
+) -> Option<FormOfHit> {
+    if let Some(hit) = extract_wiki_form_of(wiki_defs, language)
+        .or_else(|| extract_wiki_form_of(en_defs, language))
+    {
+        if normalize_lemma_search(&hit.lemma) != normalize_lemma_search(lemma) {
+            return Some(hit);
+        }
+    }
+    if language == "de" {
+        let (dwds_lemma, _) = dwds_lemma_and_pos(lemma).await;
+        if let Some(canonical) = dwds_lemma {
+            if normalize_lemma_search(&canonical) != normalize_lemma_search(lemma) {
+                return Some(FormOfHit {
+                    lemma: canonical,
+                    label: String::new(),
+                });
+            }
+        }
+    }
+    None
 }
 
 async fn fix_next_unfixed_word(env: &Env) -> Result<String> {
@@ -3238,11 +3617,85 @@ async fn fix_next_unfixed_word(env: &Env) -> Result<String> {
         return Ok("idle: no unfixed words".into());
     };
 
-    let word = word_out(&row);
-    let clean_lemma = word.lemma.replace('/', "").trim().to_string();
+    let mut word = word_out(&row);
+    let mut clean_lemma = word.lemma.replace('/', "").trim().to_string();
     if clean_lemma.is_empty() {
         mark_word_fixed(&database, &word.id).await?;
         return Ok(format!("skipped empty lemma id={}", word.id));
+    }
+
+    let original_lemma = word.lemma.clone();
+    let (wiki_for_form, en_for_form) =
+        fetch_wiktionary_definition_bodies(&clean_lemma, &word.language).await;
+    let mut lemma_fix_note = String::new();
+    if let Some(hit) =
+        resolve_canonical_lemma(&word.language, &clean_lemma, &wiki_for_form, &en_for_form)
+            .await
+    {
+        let canon = hit.lemma.trim().to_string();
+        let canon_search = normalize_lemma_search(&canon);
+        if !canon_search.is_empty() && canon_search != normalize_lemma_search(&clean_lemma) {
+            if let Some(existing) =
+                find_word_by_lemma(&database, &word.language, &canon_search).await?
+            {
+                if existing.id != word.id {
+                    merge_word_into(
+                        &database,
+                        &word.id,
+                        &existing.id,
+                        &original_lemma,
+                        &hit.label,
+                    )
+                    .await?;
+                    let Some(merged) = load_word_out(&database, &existing.id).await? else {
+                        return Ok(format!(
+                            "merged {} → missing target {}",
+                            original_lemma, existing.id
+                        ));
+                    };
+                    lemma_fix_note = format!(
+                        " merged_form={}→{} label={:?}",
+                        original_lemma, canon, hit.label
+                    );
+                    word = merged;
+                    clean_lemma = word.lemma.replace('/', "").trim().to_string();
+                } else {
+                    rename_word_lemma(
+                        &database,
+                        &word.id,
+                        &canon,
+                        &original_lemma,
+                        &hit.label,
+                    )
+                    .await?;
+                    lemma_fix_note = format!(
+                        " renamed_form={}→{} label={:?}",
+                        original_lemma, canon, hit.label
+                    );
+                    if let Some(updated) = load_word_out(&database, &word.id).await? {
+                        word = updated;
+                    }
+                    clean_lemma = canon;
+                }
+            } else {
+                rename_word_lemma(
+                    &database,
+                    &word.id,
+                    &canon,
+                    &original_lemma,
+                    &hit.label,
+                )
+                .await?;
+                lemma_fix_note = format!(
+                    " renamed_form={}→{} label={:?}",
+                    original_lemma, canon, hit.label
+                );
+                if let Some(updated) = load_word_out(&database, &word.id).await? {
+                    word = updated;
+                }
+                clean_lemma = canon;
+            }
+        }
     }
 
     let azure_from = match word.language.as_str() {
@@ -3276,7 +3729,11 @@ async fn fix_next_unfixed_word(env: &Env) -> Result<String> {
         }
     }
 
-    let (wiki_defs, en_defs) = fetch_wiktionary_definition_bodies(&clean_lemma, &word.language).await;
+    let (wiki_defs, en_defs) = if lemma_fix_note.is_empty() {
+        (wiki_for_form, en_for_form)
+    } else {
+        fetch_wiktionary_definition_bodies(&clean_lemma, &word.language).await
+    };
     if pos_source == "kept" {
         if let Some(pos) = extract_wiki_pos(&wiki_defs, &word.language)
             .or_else(|| extract_wiki_pos(&en_defs, &word.language))
@@ -3498,7 +3955,7 @@ async fn fix_next_unfixed_word(env: &Env) -> Result<String> {
     mark_word_fixed(&database, &word.id).await?;
 
     Ok(format!(
-        "fixed id={} lemma={} pos={}->{} ({}) zh={} ({}) examples={}",
+        "fixed id={} lemma={} pos={}->{} ({}) zh={} ({}) examples={}{}",
         word.id,
         word.lemma,
         word.pos,
@@ -3510,7 +3967,8 @@ async fn fix_next_unfixed_word(env: &Env) -> Result<String> {
             .first()
             .and_then(|s| s.examples.as_ref())
             .map(|e| e.len())
-            .unwrap_or(0)
+            .unwrap_or(0),
+        lemma_fix_note
     ))
 }
 
