@@ -437,7 +437,7 @@ fn normalize_pos(raw: Option<&str>) -> String {
 }
 
 fn map_alternatives(raw: Option<LlmAlternatives>) -> ExplainAlternatives {
-    let map_list = |items: Option<Vec<LlmAltItem>>| -> Vec<ExplainAlternative> {
+    let map_list = |language: &str, items: Option<Vec<LlmAltItem>>| -> Vec<ExplainAlternative> {
         items
             .unwrap_or_default()
             .into_iter()
@@ -446,9 +446,15 @@ fn map_alternatives(raw: Option<LlmAlternatives>) -> ExplainAlternatives {
                 if lemma.is_empty() {
                     return None;
                 }
+                let pos = item.pos.map(|p| normalize_pos(Some(&p)));
+                let lemma = languages::normalize_lemma_casing(
+                    language,
+                    pos.as_deref().unwrap_or("other"),
+                    &lemma,
+                );
                 Some(ExplainAlternative {
                     lemma,
-                    pos: item.pos.map(|p| normalize_pos(Some(&p))),
+                    pos,
                     note_zh: item.note_zh.filter(|s| !s.trim().is_empty()),
                 })
             })
@@ -461,9 +467,9 @@ fn map_alternatives(raw: Option<LlmAlternatives>) -> ExplainAlternatives {
         ja: None,
     });
     ExplainAlternatives {
-        de: map_list(alts.de),
-        en: map_list(alts.en),
-        ja: map_list(alts.ja),
+        de: map_list("de", alts.de),
+        en: map_list("en", alts.en),
+        ja: map_list("ja", alts.ja),
     }
 }
 
@@ -478,6 +484,8 @@ fn map_proposals(raw: Vec<LlmProposal>) -> Vec<ExplainProposal> {
             if lemma.is_empty() {
                 return None;
             }
+            let pos = normalize_pos(p.pos.as_deref());
+            let lemma = languages::normalize_lemma_casing(&language, &pos, &lemma);
             let explanations_zh = p
                 .explanations_zh
                 .unwrap_or_default()
@@ -488,7 +496,7 @@ fn map_proposals(raw: Vec<LlmProposal>) -> Vec<ExplainProposal> {
             Some(ExplainProposal {
                 language,
                 lemma,
-                pos: normalize_pos(p.pos.as_deref()),
+                pos,
                 explanations_zh,
                 note_zh: p.note_zh.filter(|s| !s.trim().is_empty()),
                 exists: false,

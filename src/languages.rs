@@ -220,6 +220,43 @@ pub fn normalize_lemma_search(lemma: &str) -> String {
         .join(" ")
 }
 
+/// Dictionary display casing: only German nouns are capitalized.
+/// English / Japanese / DE non-nouns are lowercased (Japanese scripts are unchanged).
+pub fn normalize_lemma_casing(language: &str, pos: &str, lemma: &str) -> String {
+    let trimmed = lemma.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if language == "ja" {
+        return trimmed.to_string();
+    }
+    let lower: String = trimmed
+        .chars()
+        .flat_map(|c| c.to_lowercase())
+        .collect();
+    if language == "de" && pos == "noun" {
+        capitalize_first_letter(&lower)
+    } else {
+        lower
+    }
+}
+
+fn capitalize_first_letter(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut done = false;
+    for c in s.chars() {
+        if !done && c.is_alphabetic() {
+            for u in c.to_uppercase() {
+                out.push(u);
+            }
+            done = true;
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
 fn split_slash_parts(raw: &str) -> Vec<String> {
     raw.split('/')
         .map(|s| s.trim().to_string())
@@ -241,7 +278,7 @@ fn word_out(row: &WordRow) -> WordOut {
     WordOut {
         id: row.id.clone(),
         language: row.language.clone(),
-        lemma: row.lemma.clone(),
+        lemma: normalize_lemma_casing(&row.language, &row.pos, &row.lemma),
         pos: row.pos.clone(),
         learned: row.learned != 0,
         explanations_zh,
@@ -1268,10 +1305,11 @@ async fn load_links(database: &D1Database, id: &str) -> Result<Vec<LinkedWord>> 
     for r in outbound.into_iter().chain(inbound.into_iter()) {
         let link_metadata =
             serde_json::from_str(&r.link_metadata).unwrap_or(json!({}));
+        let lemma = normalize_lemma_casing(&r.language, &r.pos, &r.lemma);
         out.push(LinkedWord {
             id: r.id,
             language: r.language,
-            lemma: r.lemma,
+            lemma,
             pos: r.pos,
             learned: r.learned != 0,
             direction: r.direction,
@@ -1290,15 +1328,16 @@ async fn create_word(mut req: Request, env: &Env) -> Result<Response> {
     if !matches!(body.language.as_str(), "de" | "en" | "ja") {
         return json_err(400, "language must be de, en, or ja");
     }
-    let lemma = body.lemma.trim();
-    if lemma.is_empty() {
+    if body.lemma.trim().is_empty() {
         return json_err(400, "lemma required");
     }
 
     let database = db(env)?;
     let now = now_secs();
     let id = new_id("w");
-    let lemma_search = normalize_lemma_search(lemma);
+    let pos = normalize_pos(body.pos.as_deref().unwrap_or("other"));
+    let lemma = normalize_lemma_casing(&body.language, &pos, body.lemma.trim());
+    let lemma_search = normalize_lemma_search(&lemma);
     let glosses = body.explanations_zh.clone().unwrap_or_default();
     let explanations = serde_json::to_string(&glosses).unwrap_or_else(|_| "[]".into());
     let metadata =
@@ -1308,7 +1347,6 @@ async fn create_word(mut req: Request, env: &Env) -> Result<Response> {
     } else {
         0
     };
-    let pos = normalize_pos(body.pos.as_deref().unwrap_or("other"));
     let frequency_rank = body.frequency_rank.filter(|n| *n >= 1);
     let rank_bind = match frequency_rank {
         Some(r) => JsValue::from_f64(r as f64),
@@ -1333,7 +1371,7 @@ async fn create_word(mut req: Request, env: &Env) -> Result<Response> {
         .bind(&[
             JsValue::from_str(&id),
             JsValue::from_str(&body.language),
-            JsValue::from_str(lemma),
+            JsValue::from_str(&lemma),
             JsValue::from_str(&lemma_search),
             JsValue::from_str(&pos),
             JsValue::from_f64(learned as f64),
@@ -1436,13 +1474,21 @@ async fn patch_word(mut req: Request, env: &Env, id: &str) -> Result<Response> {
         return json_err(404, "word not found");
     };
 
-    let lemma = body
+    let pos = body
+        .pos
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| existing.pos.clone());
+    let lemma_raw = body
         .lemma
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .unwrap_or(&existing.lemma);
-    let lemma_search = normalize_lemma_search(lemma);
+    let lemma = normalize_lemma_casing(&existing.language, &pos, lemma_raw);
+    let lemma_search = normalize_lemma_search(&lemma);
     if lemma_search != existing.lemma_search {
         if let Some(other) =
             find_word_by_lemma(&database, &existing.language, &lemma_search).await?
@@ -1452,13 +1498,6 @@ async fn patch_word(mut req: Request, env: &Env, id: &str) -> Result<Response> {
             }
         }
     }
-    let pos = body
-        .pos
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
-        .unwrap_or_else(|| existing.pos.clone());
     let learned = body
         .learned
         .map(|b| if b { 1i64 } else { 0 })
@@ -1487,7 +1526,7 @@ async fn patch_word(mut req: Request, env: &Env, id: &str) -> Result<Response> {
              WHERE id = ?",
         )
         .bind(&[
-            JsValue::from_str(lemma),
+            JsValue::from_str(&lemma),
             JsValue::from_str(&lemma_search),
             JsValue::from_str(&pos),
             JsValue::from_f64(learned as f64),
@@ -1622,7 +1661,8 @@ async fn upsert_de_word(
     metadata: Value,
     frequency_rank: Option<i64>,
 ) -> Result<(String, bool)> {
-    let lemma_search = normalize_lemma_search(lemma);
+    let lemma = normalize_lemma_casing("de", pos, lemma);
+    let lemma_search = normalize_lemma_search(&lemma);
     let now = now_secs();
     let explanations = serde_json::to_string(explanations_zh).unwrap_or_else(|_| "[]".into());
     let meta_str = serde_json::to_string(&metadata).unwrap_or_else(|_| "{}".into());
@@ -1643,7 +1683,7 @@ async fn upsert_de_word(
                  WHERE id = ?",
             )
             .bind(&[
-                JsValue::from_str(lemma),
+                JsValue::from_str(&lemma),
                 JsValue::from_str(pos),
                 JsValue::from_f64(if learned { 1.0 } else { 0.0 }),
                 JsValue::from_str(&explanations),
@@ -1684,7 +1724,7 @@ async fn upsert_de_word(
         )
         .bind(&[
             JsValue::from_str(&id),
-            JsValue::from_str(lemma),
+            JsValue::from_str(&lemma),
             JsValue::from_str(&lemma_search),
             JsValue::from_str(pos),
             JsValue::from_f64(if learned { 1.0 } else { 0.0 }),
@@ -1828,19 +1868,19 @@ async fn upsert_en_and_link(
     en_lemma: &str,
     pos: &str,
 ) -> Result<()> {
-    let lemma = en_lemma.trim();
-    if lemma.is_empty() {
+    if en_lemma.trim().is_empty() {
         return Ok(());
     }
+    let lemma = normalize_lemma_casing("en", pos, en_lemma.trim());
     // Strip leading "to " for verbs when storing search, but keep display lemma.
-    let lemma_search = normalize_lemma_search(lemma);
+    let lemma_search = normalize_lemma_search(&lemma);
     let now = now_secs();
 
     let en_id = if let Some(existing) = find_word_by_lemma(database, "en", &lemma_search).await? {
         database
             .prepare("UPDATE words SET lemma = ?, pos = ?, updated_at = ? WHERE id = ?")
             .bind(&[
-                JsValue::from_str(lemma),
+                JsValue::from_str(&lemma),
                 JsValue::from_str(pos),
                 JsValue::from_f64(now as f64),
                 JsValue::from_str(&existing.id),
@@ -1857,7 +1897,7 @@ async fn upsert_en_and_link(
             )
             .bind(&[
                 JsValue::from_str(&id),
-                JsValue::from_str(lemma),
+                JsValue::from_str(&lemma),
                 JsValue::from_str(&lemma_search),
                 JsValue::from_str(pos),
                 JsValue::from_f64(now as f64),
@@ -3418,6 +3458,8 @@ async fn propose_word(mut req: Request, env: &Env) -> Result<Response> {
         }
     }
 
+    lemma = normalize_lemma_casing(&language, &pos, &lemma);
+
     let frequency_rank = frequency_rank_for(&language, &lemma).await;
 
     let mut metadata = serde_json::Map::new();
@@ -3445,6 +3487,7 @@ async fn propose_word(mut req: Request, env: &Env) -> Result<Response> {
     let mut links: Vec<Value> = Vec::new();
     for to in targets {
         if let Some(foreign) = foreign_lemma(env, &language, to, &lemma).await {
+            let foreign = normalize_lemma_casing(to, &pos, &foreign);
             links.push(json!({
                 "language": to,
                 "lemma": foreign,
@@ -3651,6 +3694,7 @@ async fn fix_word_by_id(env: &Env, id: &str) -> Result<Option<(String, String)>>
         return Ok(None);
     };
 
+    let mut db_lemma = row.lemma.clone();
     let mut word = word_out(&row);
     let mut clean_lemma = word.lemma.replace('/', "").trim().to_string();
     if clean_lemma.is_empty() {
@@ -3661,7 +3705,7 @@ async fn fix_word_by_id(env: &Env, id: &str) -> Result<Option<(String, String)>>
         )));
     }
 
-    let original_lemma = word.lemma.clone();
+    let original_lemma = db_lemma.clone();
     let (wiki_for_form, en_for_form) =
         fetch_wiktionary_definition_bodies(&clean_lemma, &word.language).await;
     let mut lemma_fix_note = String::new();
@@ -3669,7 +3713,7 @@ async fn fix_word_by_id(env: &Env, id: &str) -> Result<Option<(String, String)>>
         resolve_canonical_lemma(&word.language, &clean_lemma, &wiki_for_form, &en_for_form)
             .await
     {
-        let canon = hit.lemma.trim().to_string();
+        let canon = normalize_lemma_casing(&word.language, &word.pos, hit.lemma.trim());
         let canon_search = normalize_lemma_search(&canon);
         if !canon_search.is_empty() && canon_search != normalize_lemma_search(&clean_lemma) {
             if let Some(existing) =
@@ -3698,6 +3742,8 @@ async fn fix_word_by_id(env: &Env, id: &str) -> Result<Option<(String, String)>>
                         original_lemma, canon, hit.label
                     );
                     word = merged;
+                    // Keep the surviving row's raw DB lemma so casing can still be persisted.
+                    db_lemma = existing.lemma.clone();
                     clean_lemma = word.lemma.replace('/', "").trim().to_string();
                 } else {
                     rename_word_lemma(
@@ -3715,6 +3761,7 @@ async fn fix_word_by_id(env: &Env, id: &str) -> Result<Option<(String, String)>>
                     if let Some(updated) = load_word_out(&database, &word.id).await? {
                         word = updated;
                     }
+                    db_lemma = canon.clone();
                     clean_lemma = canon;
                 }
             } else {
@@ -3733,6 +3780,7 @@ async fn fix_word_by_id(env: &Env, id: &str) -> Result<Option<(String, String)>>
                 if let Some(updated) = load_word_out(&database, &word.id).await? {
                     word = updated;
                 }
+                db_lemma = canon.clone();
                 clean_lemma = canon;
             }
         }
@@ -3907,6 +3955,26 @@ async fn fix_word_by_id(env: &Env, id: &str) -> Result<Option<(String, String)>>
             ])?
             .run()
             .await?;
+        word.pos = new_pos.clone();
+    }
+
+    // Dictionary casing: only German nouns keep an initial capital.
+    let cased_lemma = normalize_lemma_casing(&word.language, &new_pos, &db_lemma);
+    if cased_lemma != db_lemma {
+        let now = now_secs();
+        database
+            .prepare("UPDATE words SET lemma = ?, updated_at = ? WHERE id = ?")
+            .bind(&[
+                JsValue::from_str(&cased_lemma),
+                JsValue::from_f64(now as f64),
+                JsValue::from_str(&word.id),
+            ])?
+            .run()
+            .await?;
+        word.lemma = cased_lemma.clone();
+        clean_lemma = cased_lemma.replace('/', "").trim().to_string();
+    } else {
+        word.lemma = cased_lemma;
     }
 
     // DE noun grammar into metadata when useful.
@@ -4289,12 +4357,12 @@ async fn ensure_translation_link_word(
     pos: &str,
     explanations_zh: &[String],
 ) -> Result<String> {
-    let lemma = lemma.trim();
-    if lemma.is_empty() {
+    if lemma.trim().is_empty() {
         return Ok(String::new());
     }
-    let lemma_search = normalize_lemma_search(lemma);
     let pos = normalize_pos(pos);
+    let lemma = normalize_lemma_casing(language, &pos, lemma.trim());
+    let lemma_search = normalize_lemma_search(&lemma);
     if let Some(existing) = find_word_by_lemma(database, language, &lemma_search).await? {
         insert_link(database, from_word_id, &existing.id, "translation", None).await?;
         return Ok(existing.id);
@@ -4311,7 +4379,7 @@ async fn ensure_translation_link_word(
         .bind(&[
             JsValue::from_str(&id),
             JsValue::from_str(language),
-            JsValue::from_str(lemma),
+            JsValue::from_str(&lemma),
             JsValue::from_str(&lemma_search),
             JsValue::from_str(&pos),
             JsValue::from_str(&explanations),
@@ -4334,4 +4402,40 @@ async fn ensure_translation_link_word(
     }
     insert_link(database, from_word_id, &id, "translation", None).await?;
     Ok(id)
+}
+
+#[cfg(test)]
+mod lemma_casing_tests {
+    use super::{capitalize_first_letter, normalize_lemma_casing};
+
+    #[test]
+    fn english_nouns_lowercase() {
+        assert_eq!(normalize_lemma_casing("en", "noun", "Monastery"), "monastery");
+        assert_eq!(normalize_lemma_casing("en", "verb", "Deceive"), "deceive");
+    }
+
+    #[test]
+    fn german_nouns_capitalized() {
+        assert_eq!(normalize_lemma_casing("de", "noun", "schiff"), "Schiff");
+        assert_eq!(normalize_lemma_casing("de", "noun", "SCHIFF"), "Schiff");
+        assert_eq!(normalize_lemma_casing("de", "noun", "übernachtung"), "Übernachtung");
+    }
+
+    #[test]
+    fn german_non_nouns_lowercase() {
+        assert_eq!(normalize_lemma_casing("de", "verb", "Gehen"), "gehen");
+        assert_eq!(normalize_lemma_casing("de", "adjective", "Schön"), "schön");
+        assert_eq!(normalize_lemma_casing("de", "adverb", "Oft"), "oft");
+    }
+
+    #[test]
+    fn japanese_unchanged() {
+        assert_eq!(normalize_lemma_casing("ja", "noun", "寿司"), "寿司");
+        assert_eq!(normalize_lemma_casing("ja", "noun", "Sushi"), "Sushi");
+    }
+
+    #[test]
+    fn capitalize_skips_non_letters() {
+        assert_eq!(capitalize_first_letter("123abc"), "123Abc");
+    }
 }
