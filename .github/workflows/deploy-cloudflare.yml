@@ -6,6 +6,11 @@ on:
     branches:
       - main
   workflow_dispatch:
+    inputs:
+      word_fix_cron:
+        description: Enable word-fix cron (* * * * *)
+        type: boolean
+        default: false
 
 concurrency:
   group: cloudflare-deploy-${{ github.ref }}
@@ -16,6 +21,23 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+
+      - name: Configure word-fix cron
+        env:
+          WORD_FIX_CRON: ${{ github.event_name == 'workflow_dispatch' && inputs.word_fix_cron || false }}
+        run: |
+          set -euo pipefail
+          if [ "$WORD_FIX_CRON" = "true" ]; then
+            if ! grep -q 'crons = \[\]' wrangler.toml; then
+              echo "expected paused crons = [] in wrangler.toml" >&2
+              exit 1
+            fi
+            sed -i 's/crons = \[\]/crons = ["* * * * *"]/' wrangler.toml
+            echo "word-fix cron enabled for this deploy"
+            grep -n 'crons =' wrangler.toml
+          else
+            echo "word-fix cron left paused (crons = [])"
+          fi
 
       - name: Install Rust (wasm32)
         uses: dtolnay/rust-toolchain@stable
