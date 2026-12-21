@@ -22,6 +22,7 @@ custom_domain = true
 R2_BUCKET = "storage-zhongli"
 R2_PREFIX = "stickers/"
 R2_FINANCE_PREFIX = "finance/"
+D1_DATABASE_ID = "f04fba32-cf32-4bb1-b78d-be3724cd3c35"
 CREDENTIALS_TTL_SECONDS = "3600"
 WEBAUTHN_RP_ID = "zhongli.dev"
 WEBAUTHN_ORIGINS = "https://zhongli.dev,https://lelelemonade.github.io,http://localhost:5173"
@@ -46,7 +47,7 @@ binding = "AI"
 
 # Word-fix cron is paused by default. Enable for one deploy via Actions →
 # Deploy Cloudflare Worker → Run workflow → "Enable word-fix cron".
-# When on: up to 5 unfixed words / minute (Azure Translator F0 + Wiktionary).
+# When on: up to 5 id-cursor steps / minute (skip fixed; enrich unfixed).
 [triggers]
 crons = []
 
