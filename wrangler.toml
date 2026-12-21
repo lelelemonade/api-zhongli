@@ -44,9 +44,11 @@ migrations_dir = "migrations"
 [ai]
 binding = "AI"
 
-# Up to 5 unfixed words / minute — paced for Azure Translator F0 + Wiktionary politeness.
+# Word-fix cron is paused by default. Enable for one deploy via Actions →
+# Deploy Cloudflare Worker → Run workflow → "Enable word-fix cron".
+# When on: up to 5 unfixed words / minute (Azure Translator F0 + Wiktionary).
 [triggers]
-crons = ["* * * * *"]
+crons = []
 
 [observability]
 enabled = false
