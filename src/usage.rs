@@ -15,6 +15,11 @@ const WORKERS_REQUESTS_DAY: u64 = 100_000;
 const R2_STORAGE_BYTES: u64 = 10 * 1024 * 1024 * 1024;
 const R2_CLASS_A_MONTH: u64 = 1_000_000;
 const R2_CLASS_B_MONTH: u64 = 10_000_000;
+/// Workers Free D1 daily caps (reset 00:00 UTC).
+const D1_ROWS_READ_DAY: u64 = 5_000_000;
+const D1_ROWS_WRITTEN_DAY: u64 = 100_000;
+/// `zhongli-languages` — keep in sync with wrangler.toml `database_id`.
+const D1_DATABASE_ID: &str = "f04fba32-cf32-4bb1-b78d-be3724cd3c35";
 
 const METER_AZURE_TRANSLATOR_CHARS: &str = "azure_translator_chars";
 
@@ -277,6 +282,54 @@ async fn r2_storage_bytes(env: &Env) -> Option<u64> {
         .and_then(|v| v.as_u64().or_else(|| v.as_f64().map(|n| n.max(0.0) as u64)))
 }
 
+async fn d1_rows_today(env: &Env) -> Option<(u64, u64)> {
+    let account = account_id(env)?;
+    let day = utc_day_key();
+    let database_id = env
+        .var("D1_DATABASE_ID")
+        .ok()
+        .map(|v| v.to_string())
+        .unwrap_or_else(|| D1_DATABASE_ID.into());
+    let query = r#"
+      query($a: String!, $d: Date!, $db: String!) {
+        viewer {
+          accounts(filter: { accountTag: $a }) {
+            d1AnalyticsAdaptiveGroups(
+              limit: 100
+              filter: { date: $d, databaseId: $db }
+            ) {
+              sum { rowsRead rowsWritten }
+            }
+          }
+        }
+      }
+    "#;
+    let data = cf_graphql(
+        env,
+        query,
+        json!({ "a": account, "d": day, "db": database_id }),
+    )
+    .await?;
+    let groups = data
+        .pointer("/data/viewer/accounts/0/d1AnalyticsAdaptiveGroups")?
+        .as_array()?;
+    let mut reads = 0u64;
+    let mut writes = 0u64;
+    for g in groups {
+        let read = g
+            .pointer("/sum/rowsRead")
+            .and_then(|v| v.as_u64().or_else(|| v.as_f64().map(|n| n.max(0.0) as u64)))
+            .unwrap_or(0);
+        let write = g
+            .pointer("/sum/rowsWritten")
+            .and_then(|v| v.as_u64().or_else(|| v.as_f64().map(|n| n.max(0.0) as u64)))
+            .unwrap_or(0);
+        reads = reads.saturating_add(read);
+        writes = writes.saturating_add(write);
+    }
+    Some((reads, writes))
+}
+
 async fn r2_ops_month(env: &Env) -> Option<(u64, u64)> {
     let account = account_id(env)?;
     let bucket = env
@@ -373,8 +426,13 @@ pub async fn handle_get(env: &Env) -> Result<Response> {
         r2_ops_month(env),
     )
     .await;
+    let d1_rows = d1_rows_today(env).await;
 
     let (r2_a, r2_b) = match r2_ops {
+        Some(pair) => (Some(pair.0), Some(pair.1)),
+        None => (None, None),
+    };
+    let (d1_read, d1_write) = match d1_rows {
         Some(pair) => (Some(pair.0), Some(pair.1)),
         None => (None, None),
     };
@@ -418,6 +476,30 @@ pub async fn handle_get(env: &Env) -> Result<Response> {
             period_key: day.clone(),
             source: "cloudflare_graphql".into(),
             note: Some("api-zhongli script · free plan daily cap.".into()),
+        },
+        UsageMeter {
+            id: "d1_rows_read".into(),
+            provider: "Cloudflare".into(),
+            label: "D1 rows read".into(),
+            used: d1_read,
+            limit: D1_ROWS_READ_DAY,
+            unit: "rows".into(),
+            period: "day".into(),
+            period_key: day.clone(),
+            source: "cloudflare_graphql".into(),
+            note: Some("zhongli-languages · free plan daily cap · resets 00:00 UTC.".into()),
+        },
+        UsageMeter {
+            id: "d1_rows_written".into(),
+            provider: "Cloudflare".into(),
+            label: "D1 rows written".into(),
+            used: d1_write,
+            limit: D1_ROWS_WRITTEN_DAY,
+            unit: "rows".into(),
+            period: "day".into(),
+            period_key: day.clone(),
+            source: "cloudflare_graphql".into(),
+            note: Some("zhongli-languages · free plan daily cap · resets 00:00 UTC.".into()),
         },
         UsageMeter {
             id: "r2_storage".into(),
