@@ -10,7 +10,7 @@ Cloudflare Worker credentials/API for [zhongli.dev](https://zhongli.dev): R2 tem
 
 | Path | Role |
 |------|------|
-| `src/` | Rust Worker (`workers-rs` + wrangler) |
+| `src/` | Rust Worker (`workers-rs` + wrangler); fat features live under `src/{auth,explain,finance,languages,usage}/` (file-split via `include!`, same module namespace) |
 | `migrations/` | D1 SQL migrations |
 | `docs/CLOUDFLARE.md` | Secrets, local dev, deploy |
 | `.github/workflows/deploy-cloudflare.yml` | Deploy on push to `main` |

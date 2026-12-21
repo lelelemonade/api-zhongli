@@ -1,0 +1,32 @@
+//! Languages vocabulary API backed by D1.
+
+use crate::auth;
+use crate::shared::ErrorResponse;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use wasm_bindgen::JsValue;
+use worker::*;
+
+const BINDING: &str = "LanguagesDB";
+const AZURE_TRANSLATE_URL: &str =
+    "https://api.cognitive.microsofttranslator.com/translate?api-version=3.0";
+const TRANSLATE_MAX_ITEMS: usize = 20;
+const TRANSLATE_MAX_CHARS: usize = 2000;
+
+// Split across files for readability; include! keeps a single module namespace
+// so private helpers stay shared without pub(super) churn.
+include!("types.rs");
+include!("util.rs");
+include!("router.rs");
+include!("words_read.rs");
+include!("words_write.rs");
+include!("import.rs");
+include!("wiktionary.rs");
+include!("translate.rs");
+include!("audit.rs");
+include!("propose.rs");
+include!("fix_schedule.rs");
+include!("fix_wiki.rs");
+include!("fix_word.rs");
+include!("tests_lemma_casing.rs");

@@ -1,0 +1,101 @@
+#[derive(Debug, Deserialize)]
+pub struct ExplainBody {
+    /// Chinese (or mixed) word / phrase the owner already knows.
+    pub message: String,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
+pub struct ExplainProposal {
+    pub language: String,
+    pub lemma: String,
+    pub pos: String,
+    pub explanations_zh: Vec<String>,
+    pub note_zh: Option<String>,
+    pub exists: bool,
+    pub existing_id: Option<String>,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone)]
+pub struct ExplainAlternative {
+    pub lemma: String,
+    pub pos: Option<String>,
+    pub note_zh: Option<String>,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone, Default)]
+pub struct LexiconZh {
+    pub summary: Option<String>,
+    pub register: Option<String>,
+    pub politeness: Option<String>,
+    pub listener_feel: Option<String>,
+    pub usage: Option<String>,
+    pub culture: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ExplainResponse {
+    pub explanation_zh: String,
+    pub lexicon_zh: LexiconZh,
+    pub azure_literals: AzureLiterals,
+    pub alternatives: ExplainAlternatives,
+    pub proposals: Vec<ExplainProposal>,
+    pub model: String,
+    /// `llm` when Workers AI JSON parsed; `azure_fallback` only if the model failed.
+    pub source: String,
+    pub timings: ExplainTimings,
+}
+
+#[derive(Debug, Serialize, Default)]
+pub struct ExplainTimings {
+    pub llm_ms: u64,
+    pub azure_ms: u64,
+}
+
+fn now_ms() -> u64 {
+    js_sys::Date::now() as u64
+}
+
+#[derive(Debug, Serialize, Default)]
+pub struct AzureLiterals {
+    pub de: Option<String>,
+    pub en: Option<String>,
+    pub ja: Option<String>,
+}
+
+#[derive(Debug, Serialize, Default)]
+pub struct ExplainAlternatives {
+    pub de: Vec<ExplainAlternative>,
+    pub en: Vec<ExplainAlternative>,
+    pub ja: Vec<ExplainAlternative>,
+}
+
+#[derive(Debug, Deserialize)]
+struct LlmPayload {
+    explanation_zh: Option<String>,
+    lexicon_zh: Option<LexiconZh>,
+    alternatives: Option<LlmAlternatives>,
+    proposals: Option<Vec<LlmProposal>>,
+}
+
+#[derive(Debug, Deserialize)]
+struct LlmAlternatives {
+    de: Option<Vec<LlmAltItem>>,
+    en: Option<Vec<LlmAltItem>>,
+    ja: Option<Vec<LlmAltItem>>,
+}
+
+#[derive(Debug, Deserialize)]
+struct LlmAltItem {
+    lemma: Option<String>,
+    pos: Option<String>,
+    note_zh: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct LlmProposal {
+    language: Option<String>,
+    lemma: Option<String>,
+    pos: Option<String>,
+    explanations_zh: Option<Vec<String>>,
+    note_zh: Option<String>,
+}
