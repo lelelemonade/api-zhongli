@@ -25,7 +25,7 @@ pub struct WordRow {
     pub explanations_zh: String,
     pub metadata: String,
     pub frequency_rank: Option<i64>,
-    /// 1 when admin finished audit / approved fixes for this word.
+    /// 1 when the enrichment pipeline finished (cron / fix / create).
     #[serde(default)]
     pub fixed: i64,
     pub created_at: i64,
@@ -1404,7 +1404,15 @@ async fn create_word(mut req: Request, env: &Env) -> Result<Response> {
         }
     }
 
-    get_word(env, &id).await
+    // Same enrichment path as cron / POST …/fix / missing-article repair.
+    match fix_word_by_id(env, &id).await {
+        Ok(Some((final_id, _))) => get_word(env, &final_id).await,
+        Ok(None) => get_word(env, &id).await,
+        Err(err) => {
+            console_error!("create_word enrich failed id={id}: {err}");
+            get_word(env, &id).await
+        }
+    }
 }
 
 /// Any POS — used to stop writing duplicate lemmas.
@@ -3458,6 +3466,16 @@ async fn propose_word(mut req: Request, env: &Env) -> Result<Response> {
         }
     }
 
+    let (wiki_defs, en_defs) = fetch_wiktionary_definition_bodies(&lemma, &language).await;
+    // Prefer Wiktionary POS when DWDS/Azure left the draft as "other".
+    if pos == "other" {
+        if let Some(wiki_pos) = extract_wiki_pos(&wiki_defs, &language)
+            .or_else(|| extract_wiki_pos(&en_defs, &language))
+        {
+            pos = wiki_pos;
+        }
+    }
+
     lemma = normalize_lemma_casing(&language, &pos, &lemma);
 
     let frequency_rank = frequency_rank_for(&language, &lemma).await;
@@ -3477,6 +3495,10 @@ async fn propose_word(mut req: Request, env: &Env) -> Result<Response> {
             }
         }
     }
+
+    let senses_preview =
+        build_senses_preview(env, &language, &lemma, &explanations_zh, &wiki_defs, &en_defs)
+            .await;
 
     let targets: &[&str] = match language.as_str() {
         "de" => &["en", "ja"],
@@ -3522,6 +3544,7 @@ async fn propose_word(mut req: Request, env: &Env) -> Result<Response> {
             "metadata": Value::Object(metadata),
             "links": links,
             "existing": existing,
+            "senses_preview": senses_preview,
         }),
     )
 }
@@ -4159,6 +4182,9 @@ async fn fix_word_by_id(env: &Env, id: &str) -> Result<Option<(String, String)>>
     Ok(Some((word.id, summary)))
 }
 
+/// `fixed = 1` means the enrichment pipeline finished (cron, POST …/fix,
+/// create_word after insert, or missing-article repair). It is not a manual
+/// "looks good" flag — clients should run Fix rather than PATCHing `fixed`.
 async fn mark_word_fixed(database: &D1Database, word_id: &str) -> Result<()> {
     let now = now_secs();
     database
@@ -4305,6 +4331,100 @@ fn extract_wiki_english_glosses(definitions: &Value, word_lang: &str) -> Vec<Str
         }
     }
     out
+}
+
+/// Read-only Wiktionary preview for `/languages/words/propose` (same caps as fix).
+async fn build_senses_preview(
+    env: &Env,
+    language: &str,
+    _lemma: &str,
+    explanations_zh: &[String],
+    wiki_defs: &Value,
+    en_defs: &Value,
+) -> Vec<Value> {
+    let azure_from = match language {
+        "de" | "en" | "ja" => language,
+        _ => "de",
+    };
+
+    let mut zh_glosses: Vec<String> = explanations_zh
+        .iter()
+        .cloned()
+        .filter(|g| !g.trim().is_empty())
+        .take(5)
+        .collect();
+    if zh_glosses.is_empty() {
+        let en_glosses = extract_wiki_english_glosses(en_defs, language);
+        for gloss in en_glosses.into_iter().take(4) {
+            if let Some(zh) = azure_translate_one(env, "en", "zh-Hans", &gloss).await {
+                if !zh.is_empty() && !zh_glosses.iter().any(|g| g == &zh) {
+                    zh_glosses.push(zh);
+                }
+            }
+        }
+    }
+
+    let mut examples = extract_wiki_examples(wiki_defs, language);
+    if examples.is_empty() {
+        examples = extract_wiki_examples(en_defs, language);
+    }
+    examples.truncate(6);
+
+    let mut preview_examples: Vec<Value> = Vec::new();
+    for (sentence, maybe_tr) in examples {
+        let sentence = strip_tags(&sentence)
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        if sentence.is_empty() {
+            continue;
+        }
+        let translation_zh = if let Some(tr) = maybe_tr {
+            let plain = strip_tags(&tr)
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ");
+            if looks_like_chinese(&plain) {
+                Some(plain)
+            } else {
+                azure_translate_one(env, azure_from, "zh-Hans", &sentence)
+                    .await
+                    .or(Some(plain))
+            }
+        } else {
+            azure_translate_one(env, azure_from, "zh-Hans", &sentence).await
+        };
+        preview_examples.push(json!({
+            "sentence": sentence,
+            "translation_zh": translation_zh,
+        }));
+    }
+
+    if zh_glosses.is_empty() && preview_examples.is_empty() {
+        return Vec::new();
+    }
+
+    let mut senses: Vec<Value> = zh_glosses
+        .into_iter()
+        .map(|g| {
+            json!({
+                "glosses_zh": [g],
+                "examples": [],
+            })
+        })
+        .collect();
+    if senses.is_empty() {
+        senses.push(json!({
+            "glosses_zh": [],
+            "examples": [],
+        }));
+    }
+    if let Some(first) = senses.first_mut() {
+        if let Some(obj) = first.as_object_mut() {
+            obj.insert("examples".into(), Value::Array(preview_examples));
+        }
+    }
+    senses
 }
 
 fn extract_wiki_examples(definitions: &Value, word_lang: &str) -> Vec<(String, Option<String>)> {
