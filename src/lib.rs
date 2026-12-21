@@ -19,7 +19,7 @@ fn is_worker_read_credentials_path(path: &str) -> bool {
     is_credentials_path(path) || path == "/" || path.is_empty()
 }
 
-/// Every minute: enrich up to 5 `fixed = 0` vocabulary words (Wiktionary + Azure).
+/// Every minute: walk the words table by id cursor (up to 5 steps) and enrich unfixed rows.
 #[event(scheduled)]
 async fn scheduled(_event: ScheduledEvent, env: Env, _ctx: ScheduleContext) {
     if let Err(err) = languages::run_scheduled_word_fix(&env).await {
