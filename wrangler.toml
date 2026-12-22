@@ -42,6 +42,12 @@ database_name = "zhongli-languages"
 database_id = "f04fba32-cf32-4bb1-b78d-be3724cd3c35"
 migrations_dir = "migrations"
 
+# Languages stats cache (GROUP BY language, pos); 24h TTL in Worker code.
+[[kv_namespaces]]
+binding = "LANGUAGES_CACHE"
+id = "e1b44b4e82564c168c84d783475f2a3d"
+preview_id = "9543fce154da4b6ab9b1159e9ae991c2"
+
 [ai]
 binding = "AI"
 

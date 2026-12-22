@@ -155,6 +155,8 @@ async fn merge_word_into(
         .bind(&[JsValue::from_str(source_id)])?
         .run()
         .await?;
+    let _ = delete_word_fts(database, source_id).await;
+    let _ = reindex_word_fts(database, target_id).await;
     Ok(())
 }
 
@@ -297,6 +299,7 @@ async fn replace_word_senses(
         ])?
         .run()
         .await?;
+    let _ = reindex_word_fts(database, word_id).await;
     Ok(())
 }
 
@@ -354,6 +357,7 @@ async fn replace_word_forms(
         ])?
         .run()
         .await?;
+    let _ = reindex_word_fts(database, word_id).await;
     Ok(())
 }
 
@@ -476,6 +480,8 @@ async fn create_word(mut req: Request, env: &Env) -> Result<Response> {
             }],
         )
         .await;
+    } else {
+        let _ = reindex_word_fts(&database, &id).await;
     }
 
     if let Some(links) = body.link_to {
@@ -658,7 +664,11 @@ async fn patch_word(mut req: Request, env: &Env, id: &str) -> Result<Response> {
                 }],
             )
             .await;
+        } else {
+            let _ = reindex_word_fts(&database, id).await;
         }
+    } else {
+        let _ = reindex_word_fts(&database, id).await;
     }
 
     get_word(env, id).await

@@ -97,6 +97,8 @@ fn word_out(row: &WordRow) -> WordOut {
 }
 
 const WORD_SELECT: &str = "SELECT id, language, lemma, lemma_search, pos, learned, explanations_zh, metadata, frequency_rank, fixed, created_at, updated_at FROM words";
+/// FTS-first list: MATCH then join so D1 does not scan all language/learned rows.
+const WORD_SELECT_FTS: &str = "SELECT words.id, words.language, words.lemma, words.lemma_search, words.pos, words.learned, words.explanations_zh, words.metadata, words.frequency_rank, words.fixed, words.created_at, words.updated_at FROM words_fts f JOIN words ON words.id = f.word_id";
 
 fn require_admin(env: &Env, req: &Request) -> std::result::Result<(), (u16, String)> {
     let authorization = req.headers().get("Authorization").ok().flatten();

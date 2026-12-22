@@ -1,4 +1,28 @@
 async fn stats(env: &Env) -> Result<Response> {
+    if let Ok(kv) = env.kv(LANGUAGES_CACHE_KV) {
+        match kv.get(STATS_KV_KEY).text().await {
+            Ok(Some(cached)) => {
+                if let Ok(value) = serde_json::from_str::<Value>(&cached) {
+                    return crate::json_response(200, &value);
+                }
+            }
+            Ok(None) => {}
+            Err(err) => console_log!("languages stats kv get: {err}"),
+        }
+    }
+
+    let body = load_stats_from_d1(env).await?;
+    if let Ok(kv) = env.kv(LANGUAGES_CACHE_KV) {
+        if let Ok(putter) = kv.put(STATS_KV_KEY, body.to_string()) {
+            if let Err(err) = putter.expiration_ttl(STATS_KV_TTL_SECS).execute().await {
+                console_log!("languages stats kv put: {err}");
+            }
+        }
+    }
+    crate::json_response(200, &body)
+}
+
+async fn load_stats_from_d1(env: &Env) -> Result<Value> {
     let database = db(env)?;
     let rows = database
         .prepare(
@@ -28,12 +52,7 @@ async fn stats(env: &Env) -> Result<Response> {
         });
     }
 
-    crate::json_response(
-        200,
-        &json!({
-            "languages": by_language,
-        }),
-    )
+    Ok(json!({ "languages": by_language }))
 }
 
 #[derive(Deserialize)]
@@ -87,42 +106,34 @@ async fn list_words(req: &Request, env: &Env) -> Result<Response> {
         .find(|(k, _)| k == "cursor")
         .map(|(_, v)| v.to_string());
 
-    let mut sql = format!("{WORD_SELECT} WHERE 1=1");
+    let fts_q = if q.trim().is_empty() {
+        None
+    } else {
+        fts_match_query(&q)
+    };
+    // Qualify columns when joining FTS so ORDER BY / filters hit `words`.
+    let c = if fts_q.is_some() { "words." } else { "" };
+    let mut sql = if fts_q.is_some() {
+        format!("{WORD_SELECT_FTS} WHERE words_fts MATCH ?")
+    } else {
+        format!("{WORD_SELECT} WHERE 1=1")
+    };
     let mut binds: Vec<JsValue> = Vec::new();
+    if let Some(match_q) = &fts_q {
+        binds.push(JsValue::from_str(match_q));
+    }
 
     if let Some(lang) = &lang {
-        sql.push_str(" AND language = ?");
+        sql.push_str(&format!(" AND {c}language = ?"));
         binds.push(JsValue::from_str(lang));
     }
     if let Some(pos) = &pos {
-        sql.push_str(" AND pos = ?");
+        sql.push_str(&format!(" AND {c}pos = ?"));
         binds.push(JsValue::from_str(pos));
     }
     if let Some(learned) = learned {
-        sql.push_str(" AND learned = ?");
+        sql.push_str(&format!(" AND {c}learned = ?"));
         binds.push(JsValue::from_f64(learned as f64));
-    }
-    if !q.trim().is_empty() {
-        let needle = format!("%{}%", normalize_lemma_search(&q));
-        let gloss_needle = format!("%{}%", q.trim());
-        sql.push_str(
-            " AND (
-                lemma_search LIKE ?
-                OR explanations_zh LIKE ?
-                OR EXISTS (
-                  SELECT 1 FROM word_forms f
-                  WHERE f.word_id = words.id AND f.surface_search LIKE ?
-                )
-                OR EXISTS (
-                  SELECT 1 FROM word_senses s
-                  WHERE s.word_id = words.id AND s.glosses_zh LIKE ?
-                )
-              )",
-        );
-        binds.push(JsValue::from_str(&needle));
-        binds.push(JsValue::from_str(&gloss_needle));
-        binds.push(JsValue::from_str(&needle));
-        binds.push(JsValue::from_str(&gloss_needle));
     }
 
     match sort.as_str() {
@@ -132,16 +143,16 @@ async fn list_words(req: &Request, env: &Env) -> Result<Response> {
                 let parts: Vec<&str> = cursor.splitn(3, '|').collect();
                 if parts.len() == 3 && parts[0] == "newest" {
                     if let Ok(created) = parts[1].parse::<i64>() {
-                        sql.push_str(
-                            " AND (created_at < ? OR (created_at = ? AND id < ?))",
-                        );
+                        sql.push_str(&format!(
+                            " AND ({c}created_at < ? OR ({c}created_at = ? AND {c}id < ?))",
+                        ));
                         binds.push(JsValue::from_f64(created as f64));
                         binds.push(JsValue::from_f64(created as f64));
                         binds.push(JsValue::from_str(parts[2]));
                     }
                 }
             }
-            sql.push_str(" ORDER BY created_at DESC, id DESC LIMIT ?");
+            sql.push_str(&format!(" ORDER BY {c}created_at DESC, {c}id DESC LIMIT ?"));
         }
         "oldest" => {
             // Cursor: "oldest|{created_at}|{id}"
@@ -149,16 +160,16 @@ async fn list_words(req: &Request, env: &Env) -> Result<Response> {
                 let parts: Vec<&str> = cursor.splitn(3, '|').collect();
                 if parts.len() == 3 && parts[0] == "oldest" {
                     if let Ok(created) = parts[1].parse::<i64>() {
-                        sql.push_str(
-                            " AND (created_at > ? OR (created_at = ? AND id > ?))",
-                        );
+                        sql.push_str(&format!(
+                            " AND ({c}created_at > ? OR ({c}created_at = ? AND {c}id > ?))",
+                        ));
                         binds.push(JsValue::from_f64(created as f64));
                         binds.push(JsValue::from_f64(created as f64));
                         binds.push(JsValue::from_str(parts[2]));
                     }
                 }
             }
-            sql.push_str(" ORDER BY created_at ASC, id ASC LIMIT ?");
+            sql.push_str(&format!(" ORDER BY {c}created_at ASC, {c}id ASC LIMIT ?"));
         }
         _ => {
             // Frequency (default). Cursor: "{rank}|{lemma_search}|{id}"
@@ -169,20 +180,20 @@ async fn list_words(req: &Request, env: &Env) -> Result<Response> {
                     let lemma_c = parts[1];
                     let id_c = parts[2];
                     if rank_raw.is_empty() {
-                        sql.push_str(
-                            " AND frequency_rank IS NULL AND (lemma_search > ? OR (lemma_search = ? AND id > ?))",
-                        );
+                        sql.push_str(&format!(
+                            " AND {c}frequency_rank IS NULL AND ({c}lemma_search > ? OR ({c}lemma_search = ? AND {c}id > ?))",
+                        ));
                         binds.push(JsValue::from_str(lemma_c));
                         binds.push(JsValue::from_str(lemma_c));
                         binds.push(JsValue::from_str(id_c));
                     } else if let Ok(rank) = rank_raw.parse::<i64>() {
-                        sql.push_str(
+                        sql.push_str(&format!(
                             " AND (
-                                (frequency_rank IS NOT NULL AND frequency_rank > ?)
-                                OR (frequency_rank IS NOT NULL AND frequency_rank = ? AND (lemma_search > ? OR (lemma_search = ? AND id > ?)))
-                                OR frequency_rank IS NULL
+                                ({c}frequency_rank IS NOT NULL AND {c}frequency_rank > ?)
+                                OR ({c}frequency_rank IS NOT NULL AND {c}frequency_rank = ? AND ({c}lemma_search > ? OR ({c}lemma_search = ? AND {c}id > ?)))
+                                OR {c}frequency_rank IS NULL
                               )",
-                        );
+                        ));
                         binds.push(JsValue::from_f64(rank as f64));
                         binds.push(JsValue::from_f64(rank as f64));
                         binds.push(JsValue::from_str(lemma_c));
@@ -191,13 +202,13 @@ async fn list_words(req: &Request, env: &Env) -> Result<Response> {
                     }
                 } else if parts.len() == 1 {
                     // Legacy id-only cursor.
-                    sql.push_str(" AND id > ?");
+                    sql.push_str(&format!(" AND {c}id > ?"));
                     binds.push(JsValue::from_str(cursor));
                 }
             }
-            sql.push_str(
-                " ORDER BY (frequency_rank IS NULL) ASC, frequency_rank ASC, lemma_search ASC, id ASC LIMIT ?",
-            );
+            sql.push_str(&format!(
+                " ORDER BY ({c}frequency_rank IS NULL) ASC, {c}frequency_rank ASC, {c}lemma_search ASC, {c}id ASC LIMIT ?",
+            ));
         }
     }
     binds.push(JsValue::from_f64(limit as f64));
