@@ -66,10 +66,10 @@ async fn next_word_after_cursor(
         .await
 }
 
-/// Cloudflare cron: up to 5 cursor steps per minute (`* * * * *`).
+/// Cloudflare cron: up to 10 cursor steps per minute (`* * * * *`).
 /// Advances `app_state.word_fix_cursor` by id; skips already-fixed rows; fixes one unfixed row per step.
 pub async fn run_scheduled_word_fix(env: &Env) -> Result<()> {
-    const BATCH: usize = 5;
+    const BATCH: usize = 10;
     let database = db(env)?;
     for i in 0..BATCH {
         match advance_word_fix_cursor(env, &database).await {
