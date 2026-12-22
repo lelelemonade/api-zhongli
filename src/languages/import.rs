@@ -93,6 +93,7 @@ async fn upsert_de_word(
             .await;
         }
         let _ = seed_forms_from_metadata(database, &existing.id, &metadata).await;
+        let _ = reindex_word_fts(database, &existing.id).await;
         return Ok((existing.id, true));
     }
 
@@ -129,6 +130,7 @@ async fn upsert_de_word(
         .await;
     }
     let _ = seed_forms_from_metadata(database, &id, &metadata).await;
+    let _ = reindex_word_fts(database, &id).await;
     Ok((id, false))
 }
 
