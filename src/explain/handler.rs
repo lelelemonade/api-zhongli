@@ -35,13 +35,6 @@ pub async fn explain_word(mut req: Request, env: &Env) -> Result<Response> {
         "explain start colo={colo} model={model} chars={message_chars} max_tokens={EXPLAIN_MAX_TOKENS}"
     );
 
-    let ai = match env.ai(AI_BINDING) {
-        Ok(ai) => ai,
-        Err(_) => {
-            return json_err(503, "Workers AI binding unavailable");
-        }
-    };
-
     let system = r#"You are a multilingual vocabulary coach for a Chinese speaker learning German (primary), English, and Japanese.
 Reply with ONLY valid JSON (no markdown fences) matching:
 {
@@ -73,33 +66,33 @@ Rules:
 
     let user = format!("学习者输入（中文）: {message}\n请按 JSON schema 输出。");
 
-    let input = json!({
-        "messages": [
-            { "role": "system", "content": system },
-            { "role": "user", "content": user }
-        ],
-        "max_tokens": EXPLAIN_MAX_TOKENS,
-        "temperature": 0.2,
-        "response_format": { "type": "json_object" },
-        "chat_template_kwargs": { "enable_thinking": false },
-    });
-
     let llm_started = now_ms();
-    let raw: Value = match ai.run(&model, &input).await {
+    let gemini = match crate::gemini::generate_json(
+        env,
+        &model,
+        system,
+        &user,
+        EXPLAIN_MAX_TOKENS,
+        0.2,
+    )
+    .await
+    {
         Ok(v) => v,
         Err(err) => {
             let llm_ms = now_ms().saturating_sub(llm_started);
             console_error!(
-                "Workers AI run failed after {llm_ms}ms colo={colo} model={model}: {err}"
+                "Gemini run failed after {llm_ms}ms colo={colo} model={model}: {err}"
             );
-            return json_err(502, format!("Workers AI request failed ({model})"));
+            return json_err(502, format!("Gemini request failed ({model})"));
         }
     };
     let llm_ms = now_ms().saturating_sub(llm_started);
-    let ai_shape = summarize_ai_raw(&raw);
+    let ai_shape = crate::gemini::summarize_usage(&gemini.usage);
     console_log!("explain ai_done colo={colo} llm_ms={llm_ms} {ai_shape}");
 
-    let text_raw = extract_ai_text_raw(&raw).unwrap_or_default();
+    crate::usage::record_gemini_call(env, &model, gemini.usage.prompt_tokens).await;
+
+    let text_raw = gemini.text;
     let had_think = text_raw.contains("<think>");
     let text = strip_reasoning_noise(&text_raw);
     let parsed_llm = parse_llm_json(&text);

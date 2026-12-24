@@ -74,6 +74,7 @@ jobs:
           R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
           WEBAUTHN_CREDENTIAL_JSON: ${{ secrets.WEBAUTHN_CREDENTIAL_JSON }}
           SESSION_SECRET: ${{ secrets.SESSION_SECRET }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
         run: |
           set -euo pipefail
           put_secret() {
@@ -91,3 +92,4 @@ jobs:
           put_secret R2_ACCESS_KEY_ID "$R2_ACCESS_KEY_ID"
           put_secret WEBAUTHN_CREDENTIAL_JSON "${WEBAUTHN_CREDENTIAL_JSON:-}"
           put_secret SESSION_SECRET "${SESSION_SECRET:-}"
+          put_secret GEMINI_API_KEY "${GEMINI_API_KEY:-}"

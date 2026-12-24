@@ -33,6 +33,7 @@ WEBAUTHN_ORIGINS = "https://zhongli.dev,https://lelelemonade.github.io,http://lo
 #   npx wrangler secret put R2_ACCESS_KEY_ID
 #   npx wrangler secret put WEBAUTHN_CREDENTIAL_JSON
 #   npx wrangler secret put SESSION_SECRET
+#   npx wrangler secret put GEMINI_API_KEY
 #
 # For local `wrangler dev`, copy `.dev.vars.example` → `.dev.vars`.
 
@@ -47,9 +48,6 @@ migrations_dir = "migrations"
 binding = "LANGUAGES_CACHE"
 id = "e1b44b4e82564c168c84d783475f2a3d"
 preview_id = "9543fce154da4b6ab9b1159e9ae991c2"
-
-[ai]
-binding = "AI"
 
 # Word-fix cron is paused by default. Enable for one deploy via Actions →
 # Deploy Cloudflare Worker → Run workflow → "Enable word-fix cron".

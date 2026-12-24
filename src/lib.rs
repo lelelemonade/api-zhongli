@@ -2,6 +2,7 @@ mod auth;
 mod credentials;
 mod explain;
 mod finance;
+mod gemini;
 mod languages;
 mod shared;
 mod usage;

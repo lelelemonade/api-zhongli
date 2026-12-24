@@ -33,17 +33,12 @@ async fn classify_other_transactions(mut req: Request, env: &Env) -> Result<Resp
         );
     }
 
-    let ai = match env.ai(AI_BINDING) {
-        Ok(ai) => ai,
-        Err(_) => return json_err(503, "Workers AI binding unavailable"),
-    };
-
     let scanned = rows.len();
     let mut updated = 0_i64;
     let now = now_secs();
 
     for chunk in rows.chunks(CLASSIFY_BATCH) {
-        let labels = match classify_chunk_with_ai(&ai, chunk).await {
+        let labels = match classify_chunk_with_gemini(env, chunk).await {
             Ok(map) => map,
             Err(err) => {
                 console_error!("finance classify batch failed: {err}");
@@ -103,8 +98,8 @@ async fn classify_other_transactions(mut req: Request, env: &Env) -> Result<Resp
     )
 }
 
-async fn classify_chunk_with_ai(
-    ai: &Ai,
+async fn classify_chunk_with_gemini(
+    env: &Env,
     chunk: &[ClassifyTxnRow],
 ) -> std::result::Result<std::collections::HashMap<String, String>, String> {
     use std::collections::HashMap;
@@ -144,22 +139,20 @@ Use payee + description + amount sign (positive=credit, negative=debit). One res
         lines.join("\n")
     );
 
-    let input = json!({
-        "messages": [
-            { "role": "system", "content": system },
-            { "role": "user", "content": user }
-        ],
-        "max_tokens": CLASSIFY_MAX_TOKENS,
-        "temperature": 0.0,
-        "response_format": { "type": "json_object" },
-    });
+    let gemini = crate::gemini::generate_json(
+        env,
+        CLASSIFY_MODEL,
+        system,
+        &user,
+        CLASSIFY_MAX_TOKENS,
+        0.0,
+    )
+    .await
+    .map_err(|e| format!("Gemini run failed: {e}"))?;
 
-    let raw: Value = ai
-        .run(CLASSIFY_MODEL, &input)
-        .await
-        .map_err(|e| format!("Workers AI run failed: {e}"))?;
+    crate::usage::record_gemini_call(env, CLASSIFY_MODEL, gemini.usage.prompt_tokens).await;
 
-    let text = extract_ai_text(&raw).unwrap_or_default();
+    let text = gemini.text;
     let parsed: LlmClassifyPayload = parse_classify_json(&text)
         .ok_or_else(|| format!("failed to parse classify JSON: {}", truncate_chars(&text, 200)))?;
 
@@ -183,31 +176,6 @@ fn truncate_chars(s: &str, max: usize) -> String {
         return s.to_string();
     }
     s.chars().take(max).collect::<String>() + "…"
-}
-
-fn extract_ai_text(raw: &Value) -> Option<String> {
-    if let Some(s) = raw.get("response").and_then(|v| v.as_str()) {
-        return Some(s.to_string());
-    }
-    if let Some(s) = raw.as_str() {
-        return Some(s.to_string());
-    }
-    if let Some(s) = raw.pointer("/result/response").and_then(|v| v.as_str()) {
-        return Some(s.to_string());
-    }
-    if let Some(s) = raw
-        .pointer("/choices/0/message/content")
-        .and_then(|v| v.as_str())
-    {
-        return Some(s.to_string());
-    }
-    if let Some(s) = raw
-        .pointer("/result/choices/0/message/content")
-        .and_then(|v| v.as_str())
-    {
-        return Some(s.to_string());
-    }
-    None
 }
 
 fn parse_classify_json(text: &str) -> Option<LlmClassifyPayload> {

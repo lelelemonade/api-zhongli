@@ -23,11 +23,11 @@ Response contract for the frontend:
 | `POST` | `/auth/verify` → verify assertion, return session token |
 | `GET` | `/auth/session` → check Bearer session |
 | `GET` | `/auth/register` → one-time helper page that prints `WEBAUTHN_CREDENTIAL_JSON` |
-| `GET` | `/usage` → admin free-tier usage snapshot (Azure Translator chars + Cloudflare GraphQL meters, including D1 rows read/written) |
+| `GET` | `/usage` → admin free-tier usage snapshot (Azure Translator chars + Cloudflare GraphQL meters + Gemini RPM/TPM/RPD per model) |
 | `GET` | `/languages/stats`, `/languages/words`, `/languages/words/:id`, `/languages/wiktionary` → public vocabulary read (words sorted by `frequency_rank`, most common first) |
 | `POST` | `/languages/translate` → Azure Translator F0 proxy (admin; D1-cached; EN/DE → `zh-Hans` by default) |
-| `GET` | `/languages/explain/models` → Workers AI Text Generation catalog for the vocab coach picker (admin) |
-| `POST` | `/languages/explain` → Workers AI + Azure hybrid Chinese→DE/EN/JA vocabulary coach (admin; optional `model`) |
+| `GET` | `/languages/explain/models` → curated Gemini free-tier catalog for the vocab coach picker (admin) |
+| `POST` | `/languages/explain` → Gemini + Azure hybrid Chinese→DE/EN/JA vocabulary coach (admin; optional `model`) |
 | `POST` | `/languages/frequency` → admin batch update of `frequency_rank` (see `scripts/backfill-frequency.mjs`) |
 | `POST` / `PATCH` / `DELETE` | `/languages/*` mutating routes → admin Bearer session (import, links, learned, create) |
 | `POST` | `/finance/write` → **object-read-write** temp credentials scoped to `R2_FINANCE_PREFIX` (default `finance/`; admin Bearer) |
@@ -36,7 +36,7 @@ Response contract for the frontend:
 | `GET` | `/finance/statements`, `/finance/transactions` → list uploads / filterable ledger (admin) |
 | `PATCH` | `/finance/transactions/:id` → edit `category` / `is_subscription` (admin) |
 | `POST` | `/finance/transactions/bulk-patch` → batch edit `category` / `is_subscription` (admin) |
-| `POST` | `/finance/transactions/classify` → Workers AI (`granite-4.0-h-micro`) backfill of `Other` → Travel/Groceries/Rent/Electricity/Restaurant/Withdraw/Income (admin; never overwrites non-Other) |
+| `POST` | `/finance/transactions/classify` → Gemini (`gemini-3.5-flash-lite`) backfill of `Other` → Travel/Groceries/Rent/Electricity/Restaurant/Withdraw/Income (admin; never overwrites non-Other) |
 
 Credentials come from the [R2 Temporary Credentials API](https://developers.cloudflare.com/api/resources/r2/subresources/temporary_credentials/methods/create/), scoped to `R2_PREFIX` (default `stickers/`) for stickers, or `R2_FINANCE_PREFIX` (default `finance/`) for Finance PDFs. Public callers only get sticker read; write and all `/finance/*` require a passkey-backed session.
 
@@ -46,7 +46,7 @@ Credentials come from the [R2 Temporary Credentials API](https://developers.clou
 
 **Word-fix cron:** Paused by default (`crons = []` in `wrangler.toml`). Enable for a deploy via Actions → **Deploy Cloudflare Worker** → **Run workflow** → check **Enable word-fix cron** (sets `* * * * *`). When on, each tick runs `languages::run_scheduled_word_fix` and advances an id cursor in `app_state` (`word_fix_cursor`) up to **10** steps: `WHERE id > ? ORDER BY id LIMIT 1` (wraps to the first id). Already-`fixed` rows are skipped (one row read); unfixed rows get the full enrich path. For each unfixed word it may rewrite an inflected surface to its dictionary lemma (Wiktionary “form of”, plus DWDS for German), merge into an existing lemma row when needed, and keep the old surface in `word_forms` with the Wiktionary inflection label. It then rebuilds Chinese definitions + lemma-language examples into `word_senses` / `word_sense_examples`, corrects `pos`, refreshes EN/JA translation links (Azure Dictionary + Wiktionary), and sets `fixed = 1`. New linked EN/JA stubs are created only when the source word’s `frequency_rank` is set and ≤ **10000** (NULL/unknown → no new stubs); stubs are insert-only (`fixed = 0`) and enriched on a later cursor pass. Cadence is 10 cursor steps/min to stay within Azure Translator F0, Wiktionary politeness, and D1 free-tier row reads. Requires the same Azure Translator secrets as `/languages/translate`. A later push to `main` (or a manual run with the box unchecked) redeploys with cron paused again.
 
-**Usage panel (`GET /usage`):** Admin snapshot includes Azure Translator chars plus Cloudflare GraphQL meters (Workers AI, Worker requests, **D1 rows read / written** for `zhongli-languages`, R2 storage + Class A/B). Free-plan D1 caps are 5M rows read / 100k rows written per UTC day.
+**Usage panel (`GET /usage`):** Admin snapshot includes Azure Translator chars, Cloudflare GraphQL meters (Worker requests, **D1 rows read / written** for `zhongli-languages`, R2 storage + Class A/B), and a **`gemini`** block with per-model free-tier **RPM / TPM / RPD** (app-counted from this Worker’s explain + finance calls; limits mirrored from AI Studio Free tier). Free-plan D1 caps are 5M rows read / 100k rows written per UTC day.
 
 The site talks to R2 with the S3-compatible API (`@aws-sdk/client-s3` in the browser). That SDK is a protocol client pointed at `*.r2.cloudflarestorage.com` — there is no Amazon AWS backend in this repo.
 
@@ -242,6 +242,7 @@ In `lelelemonade.github.io`:
 | `WEBAUTHN_ORIGINS` | — | `wrangler.toml` `[vars]` | Allowed assertion origins |
 | `AZURE_TRANSLATOR_KEY` | optional | yes (`wrangler secret put`) | Azure Translator F0 key |
 | `AZURE_TRANSLATOR_REGION` | optional | yes (or `[vars]`) | Usually `global` |
+| `GEMINI_API_KEY` | yes (for explain/finance AI) | yes (synced by CI when set) | Google AI Studio Gemini API key |
 
 Never commit `.dev.vars` or real tokens.
 
@@ -252,6 +253,8 @@ npx wrangler secret put AZURE_TRANSLATOR_KEY
 npx wrangler secret put AZURE_TRANSLATOR_REGION   # value: global
 npx wrangler d1 migrations apply zhongli-languages --remote
 ```
+
+**Gemini setup:** create a key at [Google AI Studio](https://aistudio.google.com/apikey), add GitHub Actions secret `GEMINI_API_KEY`, and redeploy (CI syncs the Worker secret). For local `wrangler dev`, put the same value in `.dev.vars`.
 
 ---
 

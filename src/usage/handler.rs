@@ -4,15 +4,15 @@ pub async fn handle_get(env: &Env) -> Result<Response> {
 
     let azure_chars = read_meter(env, METER_AZURE_TRANSLATOR_CHARS, &month).await;
 
-    // Fan out Cloudflare analytics reads.
-    let (ai_neurons, worker_reqs, r2_bytes, r2_ops) = futures_join4(
-        workers_ai_neurons_today(env),
+    // Fan out Cloudflare analytics reads (no Workers AI neurons — Gemini is app-tracked).
+    let (worker_reqs, r2_bytes, r2_ops, d1_rows) = futures_join4(
         workers_requests_today(env),
         r2_storage_bytes(env),
         r2_ops_month(env),
+        d1_rows_today(env),
     )
     .await;
-    let d1_rows = d1_rows_today(env).await;
+    let gemini = build_gemini_usage(env).await;
 
     let (r2_a, r2_b) = match r2_ops {
         Some(pair) => (Some(pair.0), Some(pair.1)),
@@ -38,18 +38,6 @@ pub async fn handle_get(env: &Env) -> Result<Response> {
                 "Counted on cache-miss calls from this Worker (not full Azure portal usage)."
                     .into(),
             ),
-        },
-        UsageMeter {
-            id: "workers_ai".into(),
-            provider: "Cloudflare".into(),
-            label: "Workers AI".into(),
-            used: ai_neurons,
-            limit: WORKERS_AI_NEURONS_DAY,
-            unit: "neurons".into(),
-            period: "day".into(),
-            period_key: day.clone(),
-            source: "cloudflare_graphql".into(),
-            note: Some("Resets 00:00 UTC. Analytics may lag a few minutes.".into()),
         },
         UsageMeter {
             id: "workers_requests".into(),
@@ -130,6 +118,7 @@ pub async fn handle_get(env: &Env) -> Result<Response> {
         &UsageResponse {
             as_of: now_iso(),
             meters,
+            gemini,
         },
     )
 }
@@ -147,8 +136,6 @@ where
     C: std::future::Future,
     D: std::future::Future,
 {
-    // Sequential is fine for admin-only infrequent panel; GraphQL is the heavy part.
-    // Still start conceptually together via await order — wasm futures are cooperative.
     let a = a.await;
     let b = b.await;
     let c = c.await;
