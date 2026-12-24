@@ -64,6 +64,13 @@ pub async fn handle(req: Request, env: Env, path: &str, method: Method) -> Resul
         return translate_texts(req, &env).await;
     }
 
+    if path == "/languages/explain/models" && method == Method::Get {
+        if let Err((code, err)) = require_admin(&env, &req) {
+            return json_err(code, err);
+        }
+        return crate::explain::list_explain_models(&env).await;
+    }
+
     if path == "/languages/explain" && method == Method::Post {
         if let Err((code, err)) = require_admin(&env, &req) {
             return json_err(code, err);
