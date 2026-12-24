@@ -26,7 +26,8 @@ Response contract for the frontend:
 | `GET` | `/usage` → admin free-tier usage snapshot (Azure Translator chars + Cloudflare GraphQL meters, including D1 rows read/written) |
 | `GET` | `/languages/stats`, `/languages/words`, `/languages/words/:id`, `/languages/wiktionary` → public vocabulary read (words sorted by `frequency_rank`, most common first) |
 | `POST` | `/languages/translate` → Azure Translator F0 proxy (admin; D1-cached; EN/DE → `zh-Hans` by default) |
-| `POST` | `/languages/explain` → Workers AI + Azure hybrid Chinese→DE/EN/JA vocabulary coach (admin) |
+| `GET` | `/languages/explain/models` → Workers AI Text Generation catalog for the vocab coach picker (admin) |
+| `POST` | `/languages/explain` → Workers AI + Azure hybrid Chinese→DE/EN/JA vocabulary coach (admin; optional `model`) |
 | `POST` | `/languages/frequency` → admin batch update of `frequency_rank` (see `scripts/backfill-frequency.mjs`) |
 | `POST` / `PATCH` / `DELETE` | `/languages/*` mutating routes → admin Bearer session (import, links, learned, create) |
 | `POST` | `/finance/write` → **object-read-write** temp credentials scoped to `R2_FINANCE_PREFIX` (default `finance/`; admin Bearer) |

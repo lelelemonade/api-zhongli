@@ -26,8 +26,13 @@ pub async fn explain_word(mut req: Request, env: &Env) -> Result<Response> {
         );
     }
 
+    let model = match resolve_explain_model(body.model.as_deref()) {
+        Ok(m) => m,
+        Err(err) => return json_err(400, err),
+    };
+
     console_log!(
-        "explain start colo={colo} model={EXPLAIN_MODEL} chars={message_chars} max_tokens={EXPLAIN_MAX_TOKENS}"
+        "explain start colo={colo} model={model} chars={message_chars} max_tokens={EXPLAIN_MAX_TOKENS}"
     );
 
     let ai = match env.ai(AI_BINDING) {
@@ -80,14 +85,14 @@ Rules:
     });
 
     let llm_started = now_ms();
-    let raw: Value = match ai.run(EXPLAIN_MODEL, &input).await {
+    let raw: Value = match ai.run(&model, &input).await {
         Ok(v) => v,
         Err(err) => {
             let llm_ms = now_ms().saturating_sub(llm_started);
             console_error!(
-                "Workers AI run failed after {llm_ms}ms colo={colo} model={EXPLAIN_MODEL}: {err}"
+                "Workers AI run failed after {llm_ms}ms colo={colo} model={model}: {err}"
             );
-            return json_err(502, "Workers AI request failed");
+            return json_err(502, format!("Workers AI request failed ({model})"));
         }
     };
     let llm_ms = now_ms().saturating_sub(llm_started);
@@ -169,7 +174,7 @@ Rules:
             azure_literals,
             alternatives,
             proposals,
-            model: EXPLAIN_MODEL.to_string(),
+            model,
             source: source.to_string(),
             timings: ExplainTimings { llm_ms, azure_ms },
         },

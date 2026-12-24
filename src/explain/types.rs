@@ -2,6 +2,9 @@
 pub struct ExplainBody {
     /// Chinese (or mixed) word / phrase the owner already knows.
     pub message: String,
+    /// Optional Workers AI model id (`@cf/author/name`). Defaults to [`EXPLAIN_MODEL`].
+    #[serde(default)]
+    pub model: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
