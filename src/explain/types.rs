@@ -1,8 +1,27 @@
+#[derive(Debug, Serialize, Clone)]
+pub struct ExplainModelInfo {
+    pub id: String,
+    pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub input_price_per_m: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub output_price_per_m: Option<f64>,
+}
+
+#[derive(Debug, Serialize)]
+struct ExplainModelsResponse {
+    default: String,
+    source: String,
+    models: Vec<ExplainModelInfo>,
+}
+
 #[derive(Debug, Deserialize)]
 pub struct ExplainBody {
     /// Chinese (or mixed) word / phrase the owner already knows.
     pub message: String,
-    /// Optional Workers AI model id (`@cf/author/name`). Defaults to [`EXPLAIN_MODEL`].
+    /// Optional Gemini model id (e.g. `gemini-3.5-flash-lite`). Defaults to [`EXPLAIN_MODEL`].
     #[serde(default)]
     pub model: Option<String>,
 }
@@ -43,7 +62,7 @@ pub struct ExplainResponse {
     pub alternatives: ExplainAlternatives,
     pub proposals: Vec<ExplainProposal>,
     pub model: String,
-    /// `llm` when Workers AI JSON parsed; `azure_fallback` only if the model failed.
+    /// `llm` when Gemini JSON parsed; `azure_fallback` only if the model failed.
     pub source: String,
     pub timings: ExplainTimings,
 }

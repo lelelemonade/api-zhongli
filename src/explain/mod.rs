@@ -1,16 +1,13 @@
-//! Passkey-gated Chinese → multilingual vocabulary explain via Workers AI + Azure.
+//! Passkey-gated Chinese → multilingual vocabulary explain via Gemini + Azure.
 
 use crate::languages::{self, WordRow};
 use crate::shared::ErrorResponse;
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
 use wasm_bindgen::JsValue;
 use worker::*;
 
-const AI_BINDING: &str = "AI";
-/// Default multilingual flash model for short Chinese→DE/EN/JA vocab JSON.
-/// Replaces `@cf/qwen/qwen3.8-27b`, which spent ~25–30s wall time on this task.
-const EXPLAIN_MODEL: &str = "@cf/zai-org/glm-4.7-flash";
+/// Default multilingual flash-lite model for short Chinese→DE/EN/JA vocab JSON.
+const EXPLAIN_MODEL: &str = crate::gemini::DEFAULT_MODEL;
 const EXPLAIN_MAX_CHARS: usize = 500;
 /// Coach replies are small JSON; keep the cap tight to bound latency.
 const EXPLAIN_MAX_TOKENS: u32 = 640;

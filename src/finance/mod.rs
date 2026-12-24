@@ -10,11 +10,9 @@ use crate::auth;
 use crate::credentials;
 
 const BINDING: &str = "LanguagesDB";
-const AI_BINDING: &str = "AI";
 const DEFAULT_FINANCE_PREFIX: &str = "finance/";
-/// Cheap instruct model for payee → category labels.
-/// Replaces deprecated `@cf/meta/llama-3.2-1b-instruct` (Workers AI 5028 / 410).
-const CLASSIFY_MODEL: &str = "@cf/ibm-granite/granite-4.0-h-micro";
+/// Cheap Flash-Lite for payee → category labels.
+const CLASSIFY_MODEL: &str = crate::gemini::DEFAULT_MODEL;
 const CLASSIFY_BATCH: usize = 40;
 const CLASSIFY_MAX_TOKENS: u32 = 1024;
 const CLASSIFY_DEFAULT_LIMIT: usize = 300;

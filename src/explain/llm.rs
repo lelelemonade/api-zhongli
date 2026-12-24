@@ -1,33 +1,3 @@
-/// Compact shape of a Workers AI payload for wrangler/logpush (tokens, finish, keys).
-fn summarize_ai_raw(raw: &Value) -> String {
-    let keys = match raw {
-        Value::Object(map) => map.keys().cloned().collect::<Vec<_>>().join(","),
-        Value::Array(_) => "array".into(),
-        other => other.to_string(),
-    };
-    let usage = raw.get("usage").or_else(|| raw.pointer("/result/usage"));
-    let token = |name: &str| -> String {
-        let alt = name.replace("tokens", "token_count");
-        usage
-            .and_then(|u| u.get(name).or_else(|| u.get(alt.as_str())))
-            .and_then(|v| v.as_u64().or_else(|| v.as_f64().map(|n| n as u64)))
-            .map(|n| n.to_string())
-            .unwrap_or_else(|| "-".into())
-    };
-    let finish = raw
-        .pointer("/choices/0/finish_reason")
-        .or_else(|| raw.pointer("/result/choices/0/finish_reason"))
-        .or_else(|| raw.get("finish_reason"))
-        .and_then(|v| v.as_str())
-        .unwrap_or("-");
-    format!(
-        "keys={keys} finish={finish} prompt_tokens={} completion_tokens={} total_tokens={}",
-        token("prompt_tokens"),
-        token("completion_tokens"),
-        token("total_tokens"),
-    )
-}
-
 /// Join three independent futures without an extra crate dependency.
 async fn futures_join3<A, B, C>(
     a: impl std::future::Future<Output = A>,
@@ -40,31 +10,6 @@ async fn futures_join3<A, B, C>(
     let b = b.await;
     let c = c.await;
     (a, b, c)
-}
-
-fn extract_ai_text_raw(raw: &Value) -> Option<String> {
-    if let Some(s) = raw.get("response").and_then(|v| v.as_str()) {
-        return Some(s.to_string());
-    }
-    if let Some(s) = raw.as_str() {
-        return Some(s.to_string());
-    }
-    if let Some(s) = raw.pointer("/result/response").and_then(|v| v.as_str()) {
-        return Some(s.to_string());
-    }
-    if let Some(s) = raw
-        .pointer("/choices/0/message/content")
-        .and_then(|v| v.as_str())
-    {
-        return Some(s.to_string());
-    }
-    if let Some(s) = raw
-        .pointer("/result/choices/0/message/content")
-        .and_then(|v| v.as_str())
-    {
-        return Some(s.to_string());
-    }
-    None
 }
 
 fn strip_reasoning_noise(text: &str) -> String {

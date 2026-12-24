@@ -44,33 +44,6 @@ fn account_id(env: &Env) -> Option<String> {
         .or_else(|| env.var("CLOUDFLARE_ACCOUNT_ID").ok().map(|v| v.to_string()))
 }
 
-async fn workers_ai_neurons_today(env: &Env) -> Option<u64> {
-    let account = account_id(env)?;
-    let day = utc_day_key();
-    let query = r#"
-      query($a: String!, $d: Date!) {
-        viewer {
-          accounts(filter: { accountTag: $a }) {
-            aiInferenceAdaptiveGroups(limit: 100, filter: { date: $d }) {
-              sum { totalNeurons }
-            }
-          }
-        }
-      }
-    "#;
-    let data = cf_graphql(env, query, json!({ "a": account, "d": day })).await?;
-    let groups = data
-        .pointer("/data/viewer/accounts/0/aiInferenceAdaptiveGroups")?
-        .as_array()?;
-    let mut total = 0.0_f64;
-    for g in groups {
-        if let Some(n) = g.pointer("/sum/totalNeurons").and_then(|v| v.as_f64()) {
-            total += n;
-        }
-    }
-    Some(total.max(0.0).round() as u64)
-}
-
 async fn workers_requests_today(env: &Env) -> Option<u64> {
     let account = account_id(env)?;
     let start = day_start_iso();
