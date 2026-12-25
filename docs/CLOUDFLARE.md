@@ -27,7 +27,7 @@ Response contract for the frontend:
 | `GET` | `/languages/stats`, `/languages/words`, `/languages/words/:id`, `/languages/wiktionary` → public vocabulary read (words sorted by `frequency_rank`, most common first) |
 | `POST` | `/languages/translate` → Azure Translator F0 proxy (admin; D1-cached; EN/DE → `zh-Hans` by default) |
 | `GET` | `/languages/explain/models` → curated Gemini free-tier catalog for the vocab coach picker (admin) |
-| `POST` | `/languages/explain` → Gemini + Azure hybrid Chinese→DE/EN/JA vocabulary coach (admin; optional `model`) |
+| `POST` | `/languages/explain` → Gemini + Azure hybrid vocab coach; input zh/de/en/ja with language detection (admin; optional `model`) |
 | `POST` | `/languages/frequency` → admin batch update of `frequency_rank` (see `scripts/backfill-frequency.mjs`) |
 | `POST` / `PATCH` / `DELETE` | `/languages/*` mutating routes → admin Bearer session (import, links, learned, create) |
 | `POST` | `/finance/write` → **object-read-write** temp credentials scoped to `R2_FINANCE_PREFIX` (default `finance/`; admin Bearer) |

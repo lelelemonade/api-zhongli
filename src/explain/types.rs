@@ -19,7 +19,7 @@ struct ExplainModelsResponse {
 
 #[derive(Debug, Deserialize)]
 pub struct ExplainBody {
-    /// Chinese (or mixed) word / phrase the owner already knows.
+    /// Word / phrase in Chinese, German, English, or Japanese (detected server-side).
     pub message: String,
     /// Optional Gemini model id (e.g. `gemini-3.5-flash-lite`). Defaults to [`EXPLAIN_MODEL`].
     #[serde(default)]
@@ -62,6 +62,9 @@ pub struct ExplainResponse {
     pub alternatives: ExplainAlternatives,
     pub proposals: Vec<ExplainProposal>,
     pub model: String,
+    /// Detected input language: `zh` | `de` | `en` | `ja`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub input_language: Option<String>,
     /// `llm` when Gemini JSON parsed; `azure_fallback` only if the model failed.
     pub source: String,
     pub timings: ExplainTimings,
@@ -93,6 +96,7 @@ pub struct ExplainAlternatives {
 
 #[derive(Debug, Deserialize)]
 struct LlmPayload {
+    input_language: Option<String>,
     explanation_zh: Option<String>,
     lexicon_zh: Option<LexiconZh>,
     alternatives: Option<LlmAlternatives>,

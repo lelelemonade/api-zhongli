@@ -1,15 +1,59 @@
-/// Join three independent futures without an extra crate dependency.
-async fn futures_join3<A, B, C>(
-    a: impl std::future::Future<Output = A>,
-    b: impl std::future::Future<Output = B>,
-    c: impl std::future::Future<Output = C>,
-) -> (A, B, C) {
-    // Sequential is fine for three Azure calls that share cache; start a first then others.
-    // Prefer true concurrency via join when wasm supports it — use futures::future::join3 pattern manually:
-    let a = a.await;
-    let b = b.await;
-    let c = c.await;
-    (a, b, c)
+fn normalize_input_language(raw: Option<&str>) -> Option<String> {
+    match raw.map(|s| s.trim().to_lowercase()).as_deref() {
+        Some("zh") | Some("zh-hans") | Some("zh-hant") | Some("chinese") => Some("zh".into()),
+        Some("de") | Some("german") => Some("de".into()),
+        Some("en") | Some("english") => Some("en".into()),
+        Some("ja") | Some("jp") | Some("japanese") => Some("ja".into()),
+        _ => None,
+    }
+}
+
+fn azure_from_for_input(input_lang: &str) -> &'static str {
+    match input_lang {
+        "de" => "de",
+        "en" => "en",
+        "ja" => "ja",
+        _ => "zh-Hans",
+    }
+}
+
+/// Build Azure DE/EN/JA literals + Chinese gloss for fallback when Gemini JSON fails.
+async fn azure_literals_for_input(
+    env: &Env,
+    from: &str,
+    message: &str,
+) -> (Option<String>, Option<String>, Option<String>, Option<String>) {
+    let own = |lang: &str| -> Option<String> {
+        if from.eq_ignore_ascii_case(lang)
+            || (lang == "zh-Hans" && from.eq_ignore_ascii_case("zh"))
+        {
+            Some(message.to_string())
+        } else {
+            None
+        }
+    };
+
+    let de = if let Some(v) = own("de") {
+        Some(v)
+    } else {
+        languages::azure_translate_one_public(env, from, "de", message).await
+    };
+    let en = if let Some(v) = own("en") {
+        Some(v)
+    } else {
+        languages::azure_translate_one_public(env, from, "en", message).await
+    };
+    let ja = if let Some(v) = own("ja") {
+        Some(v)
+    } else {
+        languages::azure_translate_one_public(env, from, "ja", message).await
+    };
+    let zh = if from.eq_ignore_ascii_case("zh-Hans") || from.eq_ignore_ascii_case("zh") {
+        Some(message.to_string())
+    } else {
+        languages::azure_translate_one_public(env, from, "zh-Hans", message).await
+    };
+    (de, en, ja, zh)
 }
 
 fn strip_reasoning_noise(text: &str) -> String {

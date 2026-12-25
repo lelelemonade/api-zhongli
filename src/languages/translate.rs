@@ -400,7 +400,8 @@ async fn azure_translate_one(env: &Env, from: &str, to: &str, text: &str) -> Opt
     Some(translated)
 }
 
-async fn azure_detect_language(env: &Env, text: &str) -> Option<String> {
+/// Azure Detect language code (e.g. `de`, `en`, `zh-Hans`).
+async fn azure_detect_language_raw(env: &Env, text: &str) -> Option<String> {
     let text = text.trim();
     if text.is_empty() {
         return None;
@@ -426,6 +427,34 @@ async fn azure_detect_language(env: &Env, text: &str) -> Option<String> {
     }
     crate::usage::record_azure_chars(env, text.chars().count() as u64).await;
     let azure_json: Value = resp.json().await.ok()?;
-    let code = azure_json.pointer("/0/language").and_then(|v| v.as_str())?;
-    study_language(code).map(str::to_string)
+    azure_json
+        .pointer("/0/language")
+        .and_then(|v| v.as_str())
+        .map(str::to_string)
+}
+
+/// Study-vocab detect: de/en/ja only (Chinese → ja for kanji lemmas).
+async fn azure_detect_language(env: &Env, text: &str) -> Option<String> {
+    let code = azure_detect_language_raw(env, text).await?;
+    study_language(&code).map(str::to_string)
+}
+
+/// Explain-input detect: zh | de | en | ja (Chinese stays Chinese).
+fn explain_input_language(code: &str) -> Option<&'static str> {
+    match code {
+        "de" => Some("de"),
+        "en" => Some("en"),
+        "ja" => Some("ja"),
+        "zh-Hans" | "zh-Hant" | "zh" | "lzh" => Some("zh"),
+        other if other.starts_with("zh") => Some("zh"),
+        _ => None,
+    }
+}
+
+pub(crate) async fn azure_detect_explain_language(env: &Env, text: &str) -> Option<String> {
+    if has_kana(text) {
+        return Some("ja".into());
+    }
+    let code = azure_detect_language_raw(env, text).await?;
+    explain_input_language(&code).map(str::to_string)
 }
