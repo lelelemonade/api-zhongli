@@ -136,7 +136,7 @@ async fn merge_word_into(
     let now = now_secs();
     database
         .prepare(
-            "UPDATE words SET learned = ?, frequency_rank = ?, fixed = 0, updated_at = ? WHERE id = ?",
+            "UPDATE words SET learned = ?, frequency_rank = ?, version = 0, updated_at = ? WHERE id = ?",
         )
         .bind(&[
             JsValue::from_f64(learned as f64),
@@ -173,7 +173,7 @@ async fn rename_word_lemma(
     let now = now_secs();
     database
         .prepare(
-            "UPDATE words SET lemma = ?, lemma_search = ?, fixed = 0, updated_at = ? WHERE id = ?",
+            "UPDATE words SET lemma = ?, lemma_search = ?, version = 0, updated_at = ? WHERE id = ?",
         )
         .bind(&[
             JsValue::from_str(lemma),
@@ -608,15 +608,11 @@ async fn patch_word(mut req: Request, env: &Env, id: &str) -> Result<Response> {
         existing.metadata.clone()
     };
     let frequency_rank = body.frequency_rank.or(existing.frequency_rank);
-    let fixed = body
-        .fixed
-        .map(|b| if b { 1i64 } else { 0 })
-        .unwrap_or(existing.fixed);
     let now = now_secs();
 
     database
         .prepare(
-            "UPDATE words SET lemma = ?, lemma_search = ?, pos = ?, learned = ?, explanations_zh = ?, metadata = ?, frequency_rank = ?, fixed = ?, updated_at = ?
+            "UPDATE words SET lemma = ?, lemma_search = ?, pos = ?, learned = ?, explanations_zh = ?, metadata = ?, frequency_rank = ?, updated_at = ?
              WHERE id = ?",
         )
         .bind(&[
@@ -630,7 +626,6 @@ async fn patch_word(mut req: Request, env: &Env, id: &str) -> Result<Response> {
                 Some(r) => JsValue::from_f64(r as f64),
                 None => JsValue::NULL,
             },
-            JsValue::from_f64(fixed as f64),
             JsValue::from_f64(now as f64),
             JsValue::from_str(id),
         ])?

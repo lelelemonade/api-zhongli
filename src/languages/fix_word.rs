@@ -23,7 +23,7 @@ async fn fix_word_by_id(env: &Env, id: &str) -> Result<Option<(String, String)>>
     let mut word = word_out(&row);
     let mut clean_lemma = word.lemma.replace('/', "").trim().to_string();
     if clean_lemma.is_empty() {
-        mark_word_fixed(&database, &word.id).await?;
+        mark_word_version(&database, &word.id).await?;
         return Ok(Some((
             word.id.clone(),
             format!("skipped empty lemma id={}", word.id),
@@ -205,67 +205,70 @@ async fn fix_word_by_id(env: &Env, id: &str) -> Result<Option<(String, String)>>
         }
     }
 
-    // --- Examples (lemma language + Chinese) ---
-    let mut examples = extract_wiki_examples(&wiki_defs, &word.language);
-    if examples.is_empty() {
-        examples = extract_wiki_examples(&en_defs, &word.language);
-    }
-    examples.truncate(6);
-    let mut sense_examples: Vec<SenseExampleIn> = Vec::new();
-    for (sentence, maybe_tr) in examples {
-        let sentence = strip_tags(&sentence)
-            .split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" ");
-        if sentence.is_empty() {
-            continue;
+    // --- Senses: Wiktionary multi-POS + per-definition examples (ZH via Azure) ---
+    let wiki_bundles = extract_wiki_sense_bundles(&en_defs, &word.language);
+    let wiki_bundles = if wiki_bundles.is_empty() {
+        extract_wiki_sense_bundles(&wiki_defs, &word.language)
+    } else {
+        wiki_bundles
+    };
+    let wiki_pos_list: Vec<String> = {
+        let mut seen = std::collections::HashSet::new();
+        wiki_bundles
+            .iter()
+            .filter_map(|b| b.pos.as_ref())
+            .filter(|p| seen.insert((*p).clone()))
+            .cloned()
+            .collect()
+    };
+    if pos_source == "kept" {
+        if let Some(pos) = wiki_pos_list.first() {
+            new_pos = pos.clone();
+            pos_source = "wiktionary";
         }
-        let translation_zh = if let Some(tr) = maybe_tr {
-            let plain = strip_tags(&tr)
-                .split_whitespace()
-                .collect::<Vec<_>>()
-                .join(" ");
-            if looks_like_chinese(&plain) {
-                Some(plain)
-            } else if let Some(zh) = azure_translate_one(env, azure_from, "zh-Hans", &sentence).await
-            {
-                Some(zh)
-            } else {
-                Some(plain)
-            }
-        } else {
-            azure_translate_one(env, azure_from, "zh-Hans", &sentence).await
-        };
-        sense_examples.push(SenseExampleIn {
-            sentence,
-            translation_zh,
-        });
     }
 
-    // Build senses: one Chinese definition each; attach examples to the first sense.
-    let mut senses: Vec<SenseIn> = zh_glosses
-        .iter()
-        .map(|g| SenseIn {
-            glosses_zh: vec![g.clone()],
-            notes: None,
-            examples: None,
-        })
-        .collect();
-    if senses.is_empty() && !sense_examples.is_empty() {
-        senses.push(SenseIn {
-            glosses_zh: vec![],
-            notes: None,
-            examples: None,
-        });
-    }
-    if let Some(first) = senses.first_mut() {
-        if !sense_examples.is_empty() {
-            first.examples = Some(sense_examples);
-        }
+    let mut senses = build_enriched_senses(
+        env,
+        azure_from,
+        &zh_glosses,
+        &wiki_bundles,
+        &new_pos,
+    )
+    .await;
+    if senses.is_empty() && !zh_glosses.is_empty() {
+        senses = zh_glosses
+            .iter()
+            .map(|g| SenseIn {
+                glosses_zh: vec![g.clone()],
+                notes: None,
+                examples: None,
+            })
+            .collect();
     }
 
     if !senses.is_empty() {
         replace_word_senses(&database, &word.id, &senses).await?;
+        // Keep flat explanations_zh in sync with sense glosses.
+        let flat: Vec<String> = senses
+            .iter()
+            .flat_map(|s| s.glosses_zh.iter().cloned())
+            .collect();
+        if !flat.is_empty() {
+            zh_glosses = flat;
+            let explanations =
+                serde_json::to_string(&zh_glosses).unwrap_or_else(|_| "[]".into());
+            let now = now_secs();
+            database
+                .prepare("UPDATE words SET explanations_zh = ?, updated_at = ? WHERE id = ?")
+                .bind(&[
+                    JsValue::from_str(&explanations),
+                    JsValue::from_f64(now as f64),
+                    JsValue::from_str(&word.id),
+                ])?
+                .run()
+                .await?;
+        }
     }
 
     // Persist POS when changed.
@@ -302,18 +305,45 @@ async fn fix_word_by_id(env: &Env, id: &str) -> Result<Option<(String, String)>>
         word.lemma = cased_lemma;
     }
 
-    // DE noun grammar into metadata when useful.
+    // DE grammar / verb principal parts into metadata + word_forms.
     let mut meta = word.metadata.clone();
-    if word.language == "de" && new_pos == "noun" {
-        let (gender, plural) = fetch_de_wiktionary_grammar(&clean_lemma).await;
-        if let Some(g) = gender {
-            if let Some(obj) = meta.as_object_mut() {
-                obj.insert("gender".into(), json!(g));
+    if word.language == "de" {
+        if let Some(obj) = meta.as_object_mut() {
+            if wiki_pos_list.len() > 1 {
+                obj.insert("wiktionary_pos".into(), json!(wiki_pos_list));
             }
         }
-        if let Some(p) = plural {
+        if new_pos == "noun" {
+            let (gender, plural) = fetch_de_wiktionary_grammar(&clean_lemma).await;
+            if let Some(g) = gender {
+                if let Some(obj) = meta.as_object_mut() {
+                    obj.insert("gender".into(), json!(g));
+                }
+            }
+            if let Some(p) = plural {
+                if let Some(obj) = meta.as_object_mut() {
+                    obj.insert("plural".into(), json!(p));
+                }
+            }
+        }
+        if new_pos == "verb" {
+            let verb = fetch_de_wiktionary_verb_forms(&clean_lemma).await;
             if let Some(obj) = meta.as_object_mut() {
-                obj.insert("plural".into(), json!(p));
+                if let Some(v) = verb.praesens_3sg {
+                    obj.insert("praesens_3sg".into(), json!(v));
+                }
+                if let Some(v) = verb.praeteritum {
+                    obj.insert("praeteritum".into(), json!(v));
+                }
+                if let Some(v) = verb.participle_ii {
+                    obj.insert("participle_ii".into(), json!(v));
+                }
+                if let Some(v) = verb.hilfsverb {
+                    obj.insert("hilfsverb".into(), json!(v));
+                }
+                if let Some(v) = verb.konjunktiv_ii {
+                    obj.insert("konjunktiv_ii".into(), json!(v));
+                }
             }
         }
         let meta_str = serde_json::to_string(&meta).unwrap_or_else(|_| "{}".into());
@@ -328,11 +358,26 @@ async fn fix_word_by_id(env: &Env, id: &str) -> Result<Option<(String, String)>>
             .run()
             .await?;
         let _ = seed_forms_from_metadata(&database, &word.id, &meta).await;
+    } else if wiki_pos_list.len() > 1 {
+        if let Some(obj) = meta.as_object_mut() {
+            obj.insert("wiktionary_pos".into(), json!(wiki_pos_list));
+        }
+        let meta_str = serde_json::to_string(&meta).unwrap_or_else(|_| "{}".into());
+        let now = now_secs();
+        database
+            .prepare("UPDATE words SET metadata = ?, updated_at = ? WHERE id = ?")
+            .bind(&[
+                JsValue::from_str(&meta_str),
+                JsValue::from_f64(now as f64),
+                JsValue::from_str(&word.id),
+            ])?
+            .run()
+            .await?;
     }
 
     // --- Linked EN / JA: drop existing translation links to those langs, then recreate ---
     // New stub rows are only created when the source lemma is frequent (rank ≤ 10k);
-    // unknown/NULL rank does not create. New stubs are insert-only (fixed=0) for a later cron pass.
+    // unknown/NULL rank does not create. New stubs are insert-only (version=0) for a later cron pass.
     clear_translation_links_to_langs(&database, &word.id, &["en", "ja"]).await?;
     let allow_create_links = source_allows_new_link_words(word.frequency_rank);
 
@@ -390,10 +435,15 @@ async fn fix_word_by_id(env: &Env, id: &str) -> Result<Option<(String, String)>>
         }
     }
 
-    mark_word_fixed(&database, &word.id).await?;
+    mark_word_version(&database, &word.id).await?;
 
+    let example_count: usize = senses
+        .iter()
+        .filter_map(|s| s.examples.as_ref())
+        .map(|e| e.len())
+        .sum();
     let summary = format!(
-        "fixed id={} lemma={} pos={}->{} ({}) zh={} ({}) examples={}{}",
+        "enriched id={} lemma={} pos={}->{} ({}) zh={} ({}) senses={} examples={} version={}{}",
         word.id,
         word.lemma,
         word.pos,
@@ -401,24 +451,21 @@ async fn fix_word_by_id(env: &Env, id: &str) -> Result<Option<(String, String)>>
         pos_source,
         zh_glosses.len(),
         zh_source,
-        senses
-            .first()
-            .and_then(|s| s.examples.as_ref())
-            .map(|e| e.len())
-            .unwrap_or(0),
+        senses.len(),
+        example_count,
+        WORD_ENRICH_TARGET_VERSION,
         lemma_fix_note
     );
     Ok(Some((word.id, summary)))
 }
 
-/// `fixed = 1` means the enrichment pipeline finished (cron, POST …/fix,
-/// create_word after insert, or missing-article repair). It is not a manual
-/// "looks good" flag — clients should run Fix rather than PATCHing `fixed`.
-async fn mark_word_fixed(database: &D1Database, word_id: &str) -> Result<()> {
+/// Stamp the row at the current enrich target after cron / POST …/fix / create.
+async fn mark_word_version(database: &D1Database, word_id: &str) -> Result<()> {
     let now = now_secs();
     database
-        .prepare("UPDATE words SET fixed = 1, updated_at = ? WHERE id = ?")
+        .prepare("UPDATE words SET version = ?, updated_at = ? WHERE id = ?")
         .bind(&[
+            JsValue::from_f64(WORD_ENRICH_TARGET_VERSION as f64),
             JsValue::from_f64(now as f64),
             JsValue::from_str(word_id),
         ])?
@@ -486,7 +533,7 @@ async fn ensure_translation_link_word(
         return Ok(String::new());
     }
 
-    // Insert-only stub: leave fixed=0 so a later cursor pass enriches it.
+    // Insert-only stub: leave version=0 so a later cursor pass enriches it.
     let id = new_id("w");
     let now = now_secs();
     let explanations = serde_json::to_string(explanations_zh).unwrap_or_else(|_| "[]".into());

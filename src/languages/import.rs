@@ -148,33 +148,37 @@ async fn seed_forms_from_metadata(
         })
         .collect();
 
-    if let Some(pp) = metadata.get("participle_ii").and_then(|v| v.as_str()) {
-        let t = pp.trim();
-        if !t.is_empty()
-            && !forms.iter().any(|f| {
-                normalize_lemma_search(&f.surface) == normalize_lemma_search(t)
-                    && f.label.as_deref().unwrap_or("") == "Partizip II"
-            })
-        {
-            forms.push(FormIn {
-                surface: t.to_string(),
-                label: Some("Partizip II".into()),
-            });
+    fn push_form(forms: &mut Vec<FormIn>, surface: &str, label: &str) {
+        let t = surface.trim();
+        if t.is_empty() {
+            return;
         }
+        if forms.iter().any(|f| {
+            normalize_lemma_search(&f.surface) == normalize_lemma_search(t)
+                && f.label.as_deref().unwrap_or("") == label
+        }) {
+            return;
+        }
+        forms.push(FormIn {
+            surface: t.to_string(),
+            label: Some(label.into()),
+        });
+    }
+
+    if let Some(pp) = metadata.get("participle_ii").and_then(|v| v.as_str()) {
+        push_form(&mut forms, pp, "Partizip II");
     }
     if let Some(pl) = metadata.get("plural").and_then(|v| v.as_str()) {
-        let t = pl.trim();
-        if !t.is_empty()
-            && !forms.iter().any(|f| {
-                normalize_lemma_search(&f.surface) == normalize_lemma_search(t)
-                    && f.label.as_deref().unwrap_or("") == "Plural"
-            })
-        {
-            forms.push(FormIn {
-                surface: t.to_string(),
-                label: Some("Plural".into()),
-            });
-        }
+        push_form(&mut forms, pl, "Plural");
+    }
+    if let Some(v) = metadata.get("praesens_3sg").and_then(|v| v.as_str()) {
+        push_form(&mut forms, v, "Präsens");
+    }
+    if let Some(v) = metadata.get("praeteritum").and_then(|v| v.as_str()) {
+        push_form(&mut forms, v, "Präteritum");
+    }
+    if let Some(v) = metadata.get("konjunktiv_ii").and_then(|v| v.as_str()) {
+        push_form(&mut forms, v, "Konjunktiv II");
     }
 
     replace_word_forms(database, word_id, &forms).await

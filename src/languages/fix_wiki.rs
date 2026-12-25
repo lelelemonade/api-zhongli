@@ -338,8 +338,22 @@ async fn build_senses_preview(
 }
 
 fn extract_wiki_examples(definitions: &Value, word_lang: &str) -> Vec<(String, Option<String>)> {
+    extract_wiki_sense_bundles(definitions, word_lang)
+        .into_iter()
+        .flat_map(|b| b.examples)
+        .collect()
+}
+
+struct WikiSenseBundle {
+    pos: Option<String>,
+    gloss_en: String,
+    examples: Vec<(String, Option<String>)>,
+}
+
+/// One bundle per Wiktionary definition under matching language sections (multi-POS).
+fn extract_wiki_sense_bundles(definitions: &Value, word_lang: &str) -> Vec<WikiSenseBundle> {
     let mut out = Vec::new();
-    let mut seen = std::collections::HashSet::new();
+    let mut seen_gloss = std::collections::HashSet::new();
     let Some(root) = definitions.as_object() else {
         return out;
     };
@@ -351,41 +365,315 @@ fn extract_wiki_examples(definitions: &Value, word_lang: &str) -> Vec<(String, O
             if !section_matches_language(section, word_lang, key) {
                 continue;
             }
+            let pos = section
+                .get("partOfSpeech")
+                .and_then(|v| v.as_str())
+                .and_then(map_wiktionary_pos)
+                .map(str::to_string);
             let Some(defs) = section.get("definitions").and_then(|v| v.as_array()) else {
                 continue;
             };
             for def in defs {
+                let def_html = def
+                    .get("definition")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                // Skip form-of rows; handled by lemma rewrite.
+                if def_html.contains("form-of-definition") {
+                    continue;
+                }
+                let gloss_en = strip_tags(def_html)
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                if gloss_en.to_ascii_lowercase().contains("form of ") {
+                    continue;
+                }
+                let gloss_key = gloss_en.to_ascii_lowercase();
+                if !gloss_key.is_empty() && !seen_gloss.insert(gloss_key) {
+                    continue;
+                }
+
+                let mut examples = Vec::new();
+                let mut seen_ex = std::collections::HashSet::new();
                 if let Some(parsed) = def.get("parsedExamples").and_then(|v| v.as_array()) {
                     for item in parsed {
                         let Some(ex) = item.get("example").and_then(|v| v.as_str()) else {
                             continue;
                         };
                         let dedupe = strip_tags(ex).to_ascii_lowercase();
-                        if dedupe.is_empty() || !seen.insert(dedupe) {
+                        if dedupe.is_empty() || !seen_ex.insert(dedupe) {
                             continue;
                         }
                         let tr = item
                             .get("translation")
                             .and_then(|v| v.as_str())
                             .map(str::to_string);
-                        out.push((ex.to_string(), tr));
+                        examples.push((ex.to_string(), tr));
                     }
                 }
-                if let Some(examples) = def.get("examples").and_then(|v| v.as_array()) {
-                    for item in examples {
+                if let Some(arr) = def.get("examples").and_then(|v| v.as_array()) {
+                    for item in arr {
                         if let Some(ex) = item.as_str() {
                             let dedupe = strip_tags(ex).to_ascii_lowercase();
-                            if dedupe.is_empty() || !seen.insert(dedupe) {
+                            if dedupe.is_empty() || !seen_ex.insert(dedupe) {
                                 continue;
                             }
-                            out.push((ex.to_string(), None));
+                            examples.push((ex.to_string(), None));
                         }
                     }
+                }
+                if gloss_en.is_empty() && examples.is_empty() {
+                    continue;
+                }
+                out.push(WikiSenseBundle {
+                    pos: pos.clone(),
+                    gloss_en,
+                    examples,
+                });
+                if out.len() >= 10 {
+                    return out;
                 }
             }
         }
     }
     out
+}
+
+async fn example_to_sense_in(
+    env: &Env,
+    azure_from: &str,
+    sentence_raw: &str,
+    maybe_tr: Option<String>,
+) -> Option<SenseExampleIn> {
+    let sentence = strip_tags(sentence_raw)
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    if sentence.is_empty() {
+        return None;
+    }
+    let translation_zh = if let Some(tr) = maybe_tr {
+        let plain = strip_tags(&tr)
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        if looks_like_chinese(&plain) {
+            Some(plain)
+        } else {
+            azure_translate_one(env, azure_from, "zh-Hans", &sentence)
+                .await
+                .or(Some(plain))
+        }
+    } else {
+        azure_translate_one(env, azure_from, "zh-Hans", &sentence).await
+    };
+    Some(SenseExampleIn {
+        sentence,
+        translation_zh,
+    })
+}
+
+/// Build structured senses: prefer Wiktionary definition bundles (multi-POS + per-sense examples).
+async fn build_enriched_senses(
+    env: &Env,
+    azure_from: &str,
+    azure_zh: &[String],
+    bundles: &[WikiSenseBundle],
+    primary_pos: &str,
+) -> Vec<SenseIn> {
+    let multi_pos = {
+        let mut set = std::collections::HashSet::new();
+        for b in bundles {
+            if let Some(p) = &b.pos {
+                set.insert(p.as_str());
+            }
+        }
+        set.len() > 1
+    };
+
+    let mut senses: Vec<SenseIn> = Vec::new();
+    let mut total_examples = 0usize;
+
+    if !bundles.is_empty() {
+        for (i, bundle) in bundles.iter().enumerate() {
+            if senses.len() >= 8 {
+                break;
+            }
+            let mut glosses_zh: Vec<String> = Vec::new();
+            if !bundle.gloss_en.is_empty() {
+                // Prefer matching Azure gloss by index when available.
+                if let Some(zh) = azure_zh.get(i).cloned() {
+                    glosses_zh.push(zh);
+                } else if let Some(zh) =
+                    azure_translate_one(env, "en", "zh-Hans", &bundle.gloss_en).await
+                {
+                    if !zh.is_empty() {
+                        glosses_zh.push(zh);
+                    }
+                }
+            }
+            if glosses_zh.is_empty() {
+                if let Some(zh) = azure_zh.get(i).cloned() {
+                    glosses_zh.push(zh);
+                }
+            }
+
+            let mut examples: Vec<SenseExampleIn> = Vec::new();
+            for (sentence, tr) in bundle.examples.iter().take(3) {
+                if total_examples >= 12 {
+                    break;
+                }
+                if let Some(ex) =
+                    example_to_sense_in(env, azure_from, sentence, tr.clone()).await
+                {
+                    examples.push(ex);
+                    total_examples += 1;
+                }
+            }
+
+            if glosses_zh.is_empty() && examples.is_empty() {
+                continue;
+            }
+
+            let notes = match &bundle.pos {
+                Some(p) if multi_pos || p != primary_pos => Some(p.clone()),
+                _ => None,
+            };
+            senses.push(SenseIn {
+                glosses_zh,
+                notes,
+                examples: if examples.is_empty() {
+                    None
+                } else {
+                    Some(examples)
+                },
+            });
+        }
+    }
+
+    // If Wiktionary yielded nothing useful, fall back to Azure ZH + pooled examples.
+    if senses.is_empty() && !azure_zh.is_empty() {
+        let pooled = extract_wiki_examples_flat_from_bundles(bundles);
+        let mut remaining = pooled;
+        for (i, g) in azure_zh.iter().take(5).enumerate() {
+            let mut examples: Vec<SenseExampleIn> = Vec::new();
+            if i == 0 {
+                while examples.len() < 4 && total_examples < 12 {
+                    let Some((sentence, tr)) = remaining.pop() else {
+                        break;
+                    };
+                    if let Some(ex) = example_to_sense_in(env, azure_from, &sentence, tr).await {
+                        examples.push(ex);
+                        total_examples += 1;
+                    }
+                }
+            }
+            senses.push(SenseIn {
+                glosses_zh: vec![g.clone()],
+                notes: None,
+                examples: if examples.is_empty() {
+                    None
+                } else {
+                    Some(examples)
+                },
+            });
+        }
+    }
+
+    // Attach leftover examples to the first sense when senses exist but lack examples.
+    if let Some(first) = senses.first_mut() {
+        let has_ex = first
+            .examples
+            .as_ref()
+            .map(|e| !e.is_empty())
+            .unwrap_or(false);
+        if !has_ex {
+            let mut examples: Vec<SenseExampleIn> = Vec::new();
+            for bundle in bundles {
+                for (sentence, tr) in &bundle.examples {
+                    if examples.len() >= 4 || total_examples >= 12 {
+                        break;
+                    }
+                    if let Some(ex) =
+                        example_to_sense_in(env, azure_from, sentence, tr.clone()).await
+                    {
+                        examples.push(ex);
+                        total_examples += 1;
+                    }
+                }
+            }
+            if !examples.is_empty() {
+                first.examples = Some(examples);
+            }
+        }
+    }
+
+    senses
+}
+
+fn extract_wiki_examples_flat_from_bundles(
+    bundles: &[WikiSenseBundle],
+) -> Vec<(String, Option<String>)> {
+    bundles
+        .iter()
+        .flat_map(|b| b.examples.iter().cloned())
+        .collect()
+}
+
+struct DeVerbForms {
+    praesens_3sg: Option<String>,
+    praeteritum: Option<String>,
+    participle_ii: Option<String>,
+    hilfsverb: Option<String>,
+    konjunktiv_ii: Option<String>,
+}
+
+fn wikitext_template_field(wikitext: &str, field: &str) -> Option<String> {
+    let token = format!("{field}=");
+    let rest = wikitext.split(&token).nth(1)?;
+    let raw = rest
+        .split(|c: char| c == '|' || c == '}' || c == '\n')
+        .next()
+        .unwrap_or("")
+        .trim();
+    if raw.is_empty() || raw == "—" || raw == "-" || raw.contains("{{") {
+        return None;
+    }
+    Some(raw.to_string())
+}
+
+async fn fetch_de_wiktionary_verb_forms(lemma: &str) -> DeVerbForms {
+    let encoded = urlencoding_encode(&lemma.replace('/', ""));
+    let url = format!(
+        "https://de.wiktionary.org/w/api.php?action=parse&page={encoded}&prop=wikitext&format=json&redirects=1"
+    );
+    let empty = DeVerbForms {
+        praesens_3sg: None,
+        praeteritum: None,
+        participle_ii: None,
+        hilfsverb: None,
+        konjunktiv_ii: None,
+    };
+    let body = match fetch_json_get(&url).await {
+        Some(v) => v,
+        None => return empty,
+    };
+    let wikitext = body
+        .pointer("/parse/wikitext/*")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    if !wikitext.contains("Deutsch Verb") && !wikitext.contains("Verb Übersicht") {
+        // Still try common fields; some pages use slightly different template names.
+    }
+    DeVerbForms {
+        praesens_3sg: wikitext_template_field(wikitext, "Präsens_er, sie, es")
+            .or_else(|| wikitext_template_field(wikitext, "Präsens_er")),
+        praeteritum: wikitext_template_field(wikitext, "Präteritum_ich"),
+        participle_ii: wikitext_template_field(wikitext, "Partizip II"),
+        hilfsverb: wikitext_template_field(wikitext, "Hilfsverb"),
+        konjunktiv_ii: wikitext_template_field(wikitext, "Konjunktiv II_ich"),
+    }
 }
 
 fn looks_like_chinese(text: &str) -> bool {
