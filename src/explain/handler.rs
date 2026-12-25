@@ -36,8 +36,10 @@ pub async fn explain_word(mut req: Request, env: &Env) -> Result<Response> {
     );
 
     let system = r#"You are a multilingual vocabulary coach for a Chinese speaker learning German (primary), English, and Japanese.
+The learner may type a word or short phrase in Chinese, German, English, or Japanese. Detect which language they used.
 Reply with ONLY valid JSON (no markdown fences) matching:
 {
+  "input_language": "zh|de|en|ja",
   "explanation_zh": "一段话总括（中文）",
   "lexicon_zh": {
     "summary": "词典式释义，2-4句",
@@ -57,14 +59,16 @@ Reply with ONLY valid JSON (no markdown fences) matching:
   ]
 }
 Rules:
+- input_language: the language of the learner's input (zh, de, en, or ja).
 - All lexicon_zh and explanation_zh fields must be Chinese.
 - proposals: exactly one primary German (de) lemma; up to 3 en and up to 3 ja near-equivalents (8 total max).
+- If the input is already German/English/Japanese, still propose the German headword plus near-equivalents; explain in Chinese.
 - alternatives: extra en/ja/de synonyms (2-3 per language) with note_zh nuance; may overlap proposals.
 - Use dictionary lemmas (German nouns without article unless essential).
 - pos must be one of: verb, noun, adjective, adverb, other.
 "#;
 
-    let user = format!("学习者输入（中文）: {message}\n请按 JSON schema 输出。");
+    let user = format!("学习者输入: {message}\n请检测输入语言并按 JSON schema 输出。");
 
     let llm_started = now_ms();
     let gemini = match crate::gemini::generate_json(
@@ -102,37 +106,50 @@ Rules:
     let mut azure_literals = AzureLiterals::default();
     let mut source = "llm";
 
-    let parsed = if let Some(payload) = parsed_llm {
-        payload
+    let (parsed, mut detected_input_lang) = if let Some(payload) = parsed_llm {
+        let lang = normalize_input_language(payload.input_language.as_deref());
+        (payload, lang)
     } else {
         source = "azure_fallback";
         let azure_started = now_ms();
-        let (azure_de, azure_en, azure_ja) = futures_join3(
-            languages::azure_translate_one_public(env, "zh-Hans", "de", message),
-            languages::azure_translate_one_public(env, "zh-Hans", "en", message),
-            languages::azure_translate_one_public(env, "zh-Hans", "ja", message),
-        )
-        .await;
+        let input_lang = languages::azure_detect_explain_language(env, message)
+            .await
+            .unwrap_or_else(|| "zh".into());
+        let from = azure_from_for_input(&input_lang);
+        let (azure_de, azure_en, azure_ja, zh_gloss) =
+            azure_literals_for_input(env, from, message).await;
         azure_ms = now_ms().saturating_sub(azure_started);
         azure_literals = AzureLiterals {
             de: azure_de.clone(),
             en: azure_en.clone(),
             ja: azure_ja.clone(),
         };
-        LlmPayload {
-            explanation_zh: Some(format!(
-                "「{message}」的多语对照（模型未返回完整 JSON，已用直译候选）。"
-            )),
-            lexicon_zh: None,
-            alternatives: None,
-            proposals: Some(fallback_proposals(
-                message,
-                azure_de.as_deref(),
-                azure_en.as_deref(),
-                azure_ja.as_deref(),
-            )),
-        }
+        let gloss = zh_gloss.unwrap_or_else(|| message.to_string());
+        (
+            LlmPayload {
+                input_language: Some(input_lang.clone()),
+                explanation_zh: Some(format!(
+                    "「{message}」的多语对照（模型未返回完整 JSON，已用直译候选）。"
+                )),
+                lexicon_zh: None,
+                alternatives: None,
+                proposals: Some(fallback_proposals(
+                    &gloss,
+                    azure_de.as_deref(),
+                    azure_en.as_deref(),
+                    azure_ja.as_deref(),
+                )),
+            },
+            Some(input_lang),
+        )
     };
+
+    // Prefer LLM-reported language; otherwise Azure detect for UI chip.
+    if detected_input_lang.is_none() {
+        let azure_started = now_ms();
+        detected_input_lang = languages::azure_detect_explain_language(env, message).await;
+        azure_ms = azure_ms.saturating_add(now_ms().saturating_sub(azure_started));
+    }
 
     let explanation_zh = parsed
         .explanation_zh
@@ -154,7 +171,8 @@ Rules:
     let total_ms = now_ms().saturating_sub(started);
 
     console_log!(
-        "explain done colo={colo} source={source} llm_ms={llm_ms} azure_ms={azure_ms} enrich_ms={enrich_ms} total_ms={total_ms} parse_ok={parse_ok} had_think={had_think} text_len={} proposals={} {ai_shape}",
+        "explain done colo={colo} source={source} input_lang={} llm_ms={llm_ms} azure_ms={azure_ms} enrich_ms={enrich_ms} total_ms={total_ms} parse_ok={parse_ok} had_think={had_think} text_len={} proposals={} {ai_shape}",
+        detected_input_lang.as_deref().unwrap_or("-"),
         text.len(),
         proposals.len()
     );
@@ -168,6 +186,7 @@ Rules:
             alternatives,
             proposals,
             model,
+            input_language: detected_input_lang,
             source: source.to_string(),
             timings: ExplainTimings { llm_ms, azure_ms },
         },

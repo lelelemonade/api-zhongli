@@ -1,4 +1,4 @@
-//! Passkey-gated Chinese → multilingual vocabulary explain via Gemini + Azure.
+//! Passkey-gated multilingual (zh/de/en/ja) vocabulary explain via Gemini + Azure.
 
 use crate::languages::{self, WordRow};
 use crate::shared::ErrorResponse;
@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use wasm_bindgen::JsValue;
 use worker::*;
 
-/// Default multilingual flash-lite model for short Chinese→DE/EN/JA vocab JSON.
+/// Default multilingual flash-lite model for short zh/de/en/ja → DE/EN/JA vocab JSON.
 const EXPLAIN_MODEL: &str = crate::gemini::DEFAULT_MODEL;
 const EXPLAIN_MAX_CHARS: usize = 500;
 /// Lexicon + alternatives + proposals JSON routinely exceeds ~640 tokens; 2k leaves headroom.
