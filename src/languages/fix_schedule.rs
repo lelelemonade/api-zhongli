@@ -67,7 +67,7 @@ async fn next_word_after_cursor(
 }
 
 /// Cloudflare cron: up to 10 cursor steps per minute (`* * * * *`).
-/// Advances `app_state.word_fix_cursor` by id; skips already-fixed rows; fixes one unfixed row per step.
+/// Advances `app_state.word_fix_cursor` by id; skips rows at enrich target version; fixes one stale row per step.
 pub async fn run_scheduled_word_fix(env: &Env) -> Result<()> {
     const BATCH: usize = 10;
     let database = db(env)?;
@@ -98,8 +98,11 @@ async fn advance_word_fix_cursor(env: &Env, database: &D1Database) -> Result<Str
     // Always advance past this id so the next step is O(1) by primary key.
     write_app_state(database, WORD_FIX_CURSOR_KEY, &row.id).await?;
 
-    if row.fixed != 0 {
-        return Ok(format!("skip fixed id={} lemma={}", row.id, row.lemma));
+    if row.version >= WORD_ENRICH_TARGET_VERSION {
+        return Ok(format!(
+            "skip current id={} lemma={} version={}",
+            row.id, row.lemma, row.version
+        ));
     }
 
     match fix_word_by_id(env, &row.id).await? {

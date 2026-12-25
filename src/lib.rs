@@ -20,7 +20,7 @@ fn is_worker_read_credentials_path(path: &str) -> bool {
     is_credentials_path(path) || path == "/" || path.is_empty()
 }
 
-/// Every minute: walk the words table by id cursor (up to 10 steps) and enrich unfixed rows.
+/// Every minute: walk the words table by id cursor (up to 10 steps) and enrich rows below target version.
 #[event(scheduled)]
 async fn scheduled(_event: ScheduledEvent, env: Env, _ctx: ScheduleContext) {
     if let Err(err) = languages::run_scheduled_word_fix(&env).await {

@@ -9,9 +9,9 @@ pub struct WordRow {
     pub explanations_zh: String,
     pub metadata: String,
     pub frequency_rank: Option<i64>,
-    /// 1 when the enrichment pipeline finished (cron / fix / create).
+    /// Enrichment schema version applied by cron / fix (0 = never enriched).
     #[serde(default)]
-    pub fixed: i64,
+    pub version: i64,
     pub created_at: i64,
     pub updated_at: i64,
 }
@@ -27,8 +27,10 @@ pub struct WordOut {
     pub metadata: Value,
     /// 1 = most common in corpus; null when unknown.
     pub frequency_rank: Option<i64>,
-    /// True after admin reviewed/approved audit proposals.
-    pub fixed: bool,
+    /// Enrichment schema version on this row (0 = never enriched).
+    pub version: i64,
+    /// Current code target; rows with `version < enrich_target_version` need fix.
+    pub enrich_target_version: i64,
     pub created_at: i64,
     pub updated_at: i64,
     /// When list search hit an alternate surface, the matching form (not the lemma).
@@ -140,7 +142,6 @@ pub struct PatchWordBody {
     pub explanations_zh: Option<Vec<String>>,
     pub metadata: Option<Value>,
     pub frequency_rank: Option<i64>,
-    pub fixed: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]

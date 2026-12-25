@@ -17,6 +17,10 @@ const AZURE_TRANSLATE_URL: &str =
 const TRANSLATE_MAX_ITEMS: usize = 20;
 const TRANSLATE_MAX_CHARS: usize = 2000;
 
+/// Enrichment schema version. Cron / fix re-runs any row with `version <` this.
+/// Bump when fix_word rules change (senses, forms, POS mapping, etc.).
+const WORD_ENRICH_TARGET_VERSION: i64 = 2;
+
 // Split across files for readability; include! keeps a single module namespace
 // so private helpers stay shared without pub(super) churn.
 include!("types.rs");

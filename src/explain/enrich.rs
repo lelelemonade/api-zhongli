@@ -9,7 +9,7 @@ async fn enrich_existence(env: &Env, proposals: &mut [ExplainProposal]) {
         }
         let row = database
             .prepare(
-                "SELECT id, language, lemma, lemma_search, pos, learned, explanations_zh, metadata, frequency_rank, fixed, created_at, updated_at
+                "SELECT id, language, lemma, lemma_search, pos, learned, explanations_zh, metadata, frequency_rank, version, created_at, updated_at
                  FROM words WHERE language = ? AND lemma_search = ? LIMIT 1",
             )
             .bind(&[

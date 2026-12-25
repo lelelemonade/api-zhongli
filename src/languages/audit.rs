@@ -155,12 +155,13 @@ async fn audit_word(env: &Env, id: &str) -> Result<Response> {
         return json_err(404, "word not found");
     };
     let word = word_out(&row);
-    if word.fixed {
+    if word.version >= WORD_ENRICH_TARGET_VERSION {
         return crate::json_response(
             200,
             &json!({
                 "word_id": word.id,
-                "fixed": true,
+                "version": word.version,
+                "enrich_target_version": WORD_ENRICH_TARGET_VERSION,
                 "proposals": [],
             }),
         );
@@ -406,7 +407,8 @@ async fn audit_word(env: &Env, id: &str) -> Result<Response> {
         200,
         &json!({
             "word_id": word.id,
-            "fixed": false,
+            "version": word.version,
+            "enrich_target_version": WORD_ENRICH_TARGET_VERSION,
             "proposals": proposals,
         }),
     )
