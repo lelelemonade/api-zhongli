@@ -50,11 +50,10 @@ binding = "LANGUAGES_CACHE"
 id = "e1b44b4e82564c168c84d783475f2a3d"
 preview_id = "9543fce154da4b6ab9b1159e9ae991c2"
 
-# Word-fix cron is paused by default. Enable for one deploy via Actions →
-# Deploy Cloudflare Worker → Run workflow → "Enable word-fix cron".
-# When on: up to 5 id-cursor steps / minute (skip fixed; enrich unfixed).
+# Word-fix cron: every minute, up to 10 id-cursor steps. Runtime usage
+# precheck pauses enrich work for the rest of the UTC day at ≥70% free tier.
 [triggers]
-crons = []
+crons = ["* * * * *"]
 
 [observability]
 enabled = false
