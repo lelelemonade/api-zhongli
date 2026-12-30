@@ -68,7 +68,11 @@ async fn next_word_after_cursor(
 
 /// Cloudflare cron: up to 10 cursor steps per minute (`* * * * *`).
 /// Advances `app_state.word_fix_cursor` by id; skips rows at enrich target version; fixes one stale row per step.
+/// Skips the whole tick when free-tier UTC-day usage is ≥70% (Workers requests / D1 read / D1 write).
 pub async fn run_scheduled_word_fix(env: &Env) -> Result<()> {
+    if !crate::usage::word_fix_cron_allowed(env).await {
+        return Ok(());
+    }
     const BATCH: usize = 10;
     let database = db(env)?;
     for i in 0..BATCH {

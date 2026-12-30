@@ -31,3 +31,4 @@ include!("types.rs");
 include!("meters.rs");
 include!("cloudflare.rs");
 include!("handler.rs");
+include!("cron_precheck.rs");

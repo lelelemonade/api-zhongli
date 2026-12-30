@@ -44,6 +44,7 @@ database_id = "f04fba32-cf32-4bb1-b78d-be3724cd3c35"
 migrations_dir = "migrations"
 
 # Languages stats cache (GROUP BY language, pos); 24h TTL in Worker code.
+# Also holds word-fix cron usage pause flags (`word_fix:usage_pause:YYYY-MM-DD`).
 [[kv_namespaces]]
 binding = "LANGUAGES_CACHE"
 id = "e1b44b4e82564c168c84d783475f2a3d"
